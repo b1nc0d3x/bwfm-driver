@@ -26,6 +26,9 @@ chips can use: it carries scans, joins, keys, power save, regulatory
 changes, signal reports and access point stations between net80211 and
 the driver, so the driver only implements a table of operations.
 
+The paper [FullMAC WiFi on FreeBSD](docs/FullMAC_WiFi_on_FreeBSD.pdf)
+explains how the framework and the driver fit together.
+
 ## Tested hardware
 
 | Bus  | Chip                   | Where it was tested        |
