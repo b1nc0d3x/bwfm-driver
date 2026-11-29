@@ -1,3 +1,4 @@
+/*	$OpenBSD: if_bwfm_pci.h,v 1.9 2022/11/08 18:28:10 kettenis Exp $	*/
 /*-
  * SPDX-License-Identifier: BSD-2-Clause AND ISC
  *

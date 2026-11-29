@@ -26,8 +26,8 @@
  *   bs_stop    Stops the transfers; detach does the teardown.
  *
  * The download protocol and the control-pipe requests follow OpenBSD's
- * sys/dev/usb/if_bwfm_usb.c (Patrick Wildt) and Linux brcmfmac usb.c
- * (Broadcom); the code was written for this driver.
+ * sys/dev/usb/if_bwfm_usb.c rev 1.21 (Patrick Wildt) and Linux brcmfmac
+ * usb.c (Broadcom); the code was written for this driver.
  */
 
 #include <sys/param.h>
@@ -642,7 +642,7 @@ bwfm_usb_bs_txctl(struct bwfm_softc *bsc, const void *buf, size_t len)
 			name = (const char *)(d + 1);
 			nlen = MIN(len - sizeof(*d), 32);
 		}
-		DPRINTF(bsc, 0, "txctl failed: %s (cmd %u %.*s)\n",
+		device_printf(bsc->sc_dev, "txctl failed: %s (cmd %u %.*s)\n",
 		    usbd_errstr(err), le32toh(d->cmd), nlen, name);
 		return (EIO);
 	}
@@ -860,8 +860,7 @@ bwfm_usb_attach(device_t dev)
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "debug", CTLFLAG_RWTUN, &bsc->sc_debug, 0,
-	    "Verbosity: 0=milestones, 1=protocol, 2=per-frame, "
-	    "3=hex dumps");
+	    "Debug mask of BWFM_DEBUG_* bits (bwfmvar.h), 0 = off");
 
 	device_set_usb_desc(dev);
 

@@ -43,6 +43,7 @@
 
 #include <net/ethernet.h>
 
+#include "bwfm_debug.h"
 #include "bwfm_pci_msgbuf.h"
 
 /* Set to keep packet buffers below 4 GB, bouncing as before. */
@@ -68,12 +69,9 @@ TUNABLE_INT("hw.bwfm_pci.rxpost_batch", &bwfm_pci_rxpost_batch);
 #define	BAR2T(mb)	bwfm_pci_msgbuf_bar2_tag((mb)->sc)
 #define	BAR2H(mb)	bwfm_pci_msgbuf_bar2_handle((mb)->sc)
 
-/*
- * Debug print, silent by default.  Gated on the shared sc_debug like
- * DPRINTF() in bwfmvar.h; level 0 fires when sc_debug > 0.
- */
-#define	MDPRINTF(mb, level, ...)	do {				\
-	if (DBG(mb) > (level))						\
+/* Message ring trace, shown when BWFM_DEBUG_MSGBUF is set. */
+#define	BWFM_MB_DPRINTF(mb, ...)	do {				\
+	if ((DBG(mb) & BWFM_DEBUG_MSGBUF) != 0)				\
 		device_printf(DEV(mb), __VA_ARGS__);			\
 } while (0)
 
@@ -419,7 +417,7 @@ msgbuf_read_shared_info(struct bwfm_pci_msgbuf *mb)
 	off = rambase + ramsize - 4;
 
 	shared_addr = tcm_read32(mb, off);
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: sharedram_addr[BAR2+0x%x] = 0x%08x\n", off, shared_addr);
 
 	if (shared_addr == 0) {
@@ -445,12 +443,12 @@ msgbuf_read_shared_info(struct bwfm_pci_msgbuf *mb)
 			    candidate + BWFM_SHARED_FLAGS_OFFSET);
 			uint8_t v = f & BWFM_PCIE_SHARED_VERSION_MASK;
 
-			MDPRINTF(mb, 0,
+			BWFM_MB_DPRINTF(mb,
 			    "msgbuf: try masked 0x%x, flags=0x%08x v=%u\n",
 			    candidate, f, v);
 			if (v >= BWFM_PCIE_MIN_SHARED_VERSION &&
 			    v <= BWFM_PCIE_MAX_SHARED_VERSION) {
-				MDPRINTF(mb, 0,
+				BWFM_MB_DPRINTF(mb,
 				    "msgbuf: masked address validates: "
 				    "using 0x%x\n", candidate);
 				shared_addr = candidate;
@@ -472,7 +470,7 @@ validated:
 	flags = tcm_read32(mb, shared_addr + BWFM_SHARED_FLAGS_OFFSET);
 	mb->shared_flags = flags;
 	mb->shared_version = flags & BWFM_PCIE_SHARED_VERSION_MASK;
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: shared v=%u flags=0x%08x dma_idx=%d hostrdy_db1=%d\n",
 	    mb->shared_version, flags,
 	    !!(flags & BWFM_PCIE_SHARED_DMA_INDEX),
@@ -516,12 +514,11 @@ validated:
 	    !bwfm_pci_msgbuf_tcm_ok(mb, mb->console_addr, 20))
 		mb->console_addr = 0;
 
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: max_rxbufpost=%u rx_dataoff=0x%x ringinfo=0x%x console=0x%x\n",
 	    mb->max_rxbufpost, mb->rx_dataoffset, mb->ring_info_addr,
 	    mb->console_addr);
-	MDPRINTF(mb, 0,
-	    "msgbuf: htod_mb_data=0x%x dtoh_mb_data=0x%x\n",
+	BWFM_MB_DPRINTF(mb, "msgbuf: htod_mb_data=0x%x dtoh_mb_data=0x%x\n",
 	    mb->htod_mb_data_addr, mb->dtoh_mb_data_addr);
 	return (0);
 }
@@ -596,7 +593,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 	h2d_r = tcm_read32(mb, rinfo + BWFM_RINGINFO_H2D_R_IDX_PTR_OFFSET);
 	ring_mem_ptr = tcm_read32(mb, rinfo + BWFM_RINGINFO_RINGMEM_OFFSET);
 
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: max_sub=%u max_flow=%u max_cmp=%u ringmem=0x%x\n",
 	    max_sub, max_flow, max_cmp, ring_mem_ptr);
 
@@ -616,7 +613,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 		    h2d_w, h2d_r, d2h_w, d2h_r, ring_mem_ptr);
 		return (EIO);
 	}
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: h2d_w=0x%x h2d_r=0x%x d2h_w=0x%x d2h_r=0x%x\n",
 	    h2d_w, h2d_r, d2h_w, d2h_r);
 
@@ -671,7 +668,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 		tcm_write16(mb, ring->w_idx_addr, 0);
 		tcm_write16(mb, ring->r_idx_addr, 0);
 
-		MDPRINTF(mb, 0,
+		BWFM_MB_DPRINTF(mb,
 		    "msgbuf: ring[%d] items=%u itemsize=%u pa=0x%jx "
 		    "w_idx=0x%x r_idx=0x%x\n", i,
 		    bwfm_ring_max_item[i], itemsize[i], (uintmax_t)pa,
@@ -731,7 +728,7 @@ msgbuf_init_scratch(struct bwfm_pci_msgbuf *mb)
 	tcm_write32(mb, base + BWFM_SHARED_DMA_RINGUPD_LEN_OFFSET,
 	    BWFM_D2H_RINGUPD_BUF_LEN);
 
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: scratch pa=0x%jx ringupd pa=0x%jx (published)\n",
 	    (uintmax_t)mb->scratch.paddr, (uintmax_t)mb->ringupd.paddr);
 	return (0);
@@ -1569,7 +1566,7 @@ bwfm_pci_msgbuf_flowring_create(struct bwfm_pci_softc *sc,
 
 	mb->stat_flow_create_tx++;
 
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: FLOW_CREATE flow=%u prio=%u tid=%u da=%02x:%02x:%02x:%02x:%02x:%02x\n",
 	    fw_id, prio, fr->tid,
 	    da[0], da[1], da[2], da[3], da[4], da[5]);
@@ -1803,7 +1800,7 @@ msgbuf_process_flowring_create_cmplt(struct bwfm_pci_msgbuf *mb, void *item)
 	}
 	mtx_unlock(&mb->flow_mtx);
 
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: FLOW_CREATE_CMPLT fw_id=%u local=%u status=%d\n",
 	    fw_id, local_id, status);
 }
@@ -1840,7 +1837,7 @@ msgbuf_process_flowring_delete_cmplt(struct bwfm_pci_msgbuf *mb, void *item)
 	memset(mb->flowrings[local_id].sa, 0, 6);
 	cv_broadcast(&mb->flow_cv);
 	mtx_unlock(&mb->flow_mtx);
-	MDPRINTF(mb, 0,
+	BWFM_MB_DPRINTF(mb,
 	    "msgbuf: FLOW_DELETE_CMPLT fw_id=%u local=%u status=%d\n",
 	    fw_id, local_id, status);
 }
@@ -1891,7 +1888,7 @@ bwfm_pci_msgbuf_flowring_delete(struct bwfm_pci_softc *sc, uint16_t local_id)
 	ring_write_complete(ctl_ring);
 	mtx_unlock(&ctl_ring->lock);
 
-	MDPRINTF(mb, 0, "msgbuf: FLOW_DELETE flow=%u sent\n", fw_id);
+	BWFM_MB_DPRINTF(mb, "msgbuf: FLOW_DELETE flow=%u sent\n", fw_id);
 
 	mtx_lock(&mb->flow_mtx);
 	while (fr->status == BWFM_FLOW_OPEN) {
@@ -1934,7 +1931,7 @@ bwfm_pci_msgbuf_flowring_delete_peer(struct bwfm_pci_softc *sc,
 		    memcmp(mb->flowrings[i].da, da, 6) == 0;
 		mtx_unlock(&mb->flow_mtx);
 		if (match && bwfm_pci_msgbuf_flowring_delete(sc, i) == 0)
-			MDPRINTF(mb, 1, "msgbuf: deleted flow ring %u of "
+			BWFM_MB_DPRINTF(mb, "msgbuf: deleted flow ring %u of "
 			    "%6D\n", i, da, ":");
 	}
 }
@@ -1958,7 +1955,7 @@ bwfm_pci_msgbuf_flowring_delete_all(struct bwfm_pci_softc *sc)
 			fail++;
 	}
 	if (ok != 0 || fail != 0)
-		MDPRINTF(mb, 0,
+		BWFM_MB_DPRINTF(mb,
 		    "msgbuf: flowring_delete_all: %d deleted, %d failed\n",
 		    ok, fail);
 }
@@ -1993,7 +1990,7 @@ msgbuf_process_txstatus(struct bwfm_pci_msgbuf *mb, void *item)
 			const uint8_t *p = mtod(m, const uint8_t *);
 			etype = (uint16_t)p[12] << 8 | p[13];
 		}
-		MDPRINTF(mb, 0,
+		BWFM_MB_DPRINTF(mb,
 		    "msgbuf: TX_STATUS pktid=%u status=0x%04x len=%d etype=0x%04x\n",
 		    pktid, tx_status, m->m_pkthdr.len, etype);
 	}
@@ -2454,7 +2451,7 @@ msgbuf_process_wl_event(struct bwfm_pci_msgbuf *mb, void *item)
 		data_len_field = be32dec(&em->datalen);
 		addr = em->addr;
 
-		MDPRINTF(mb, 0,
+		BWFM_MB_DPRINTF(mb,
 		    "msgbuf: EVT %s(%u) status=%s(%u) reason=%u "
 		    "flags=0x%x ifidx=%u addr=%02x:%02x:%02x:%02x:%02x:%02x "
 		    "datalen=%u/%u v=%u eh_subtype=0x%04x usr_subtype=%u\n",
@@ -2624,7 +2621,8 @@ msgbuf_process_ctrl_msg(struct bwfm_pci_msgbuf *mb, uint32_t ring_idx,
 				cv_broadcast(&mb->dcmd_cv);
 			}
 			mtx_unlock(&mb->dcmd_mtx);
-			MDPRINTF(mb, 0, "msgbuf: stale IOCTL_CMPLT trans=%u "
+			BWFM_MB_DPRINTF(mb,
+			    "msgbuf: stale IOCTL_CMPLT trans=%u "
 			    "(want %u)\n", le16toh(ioctl->trans_id),
 			    mb->dcmd_reqid);
 			break;
@@ -2635,7 +2633,7 @@ msgbuf_process_ctrl_msg(struct bwfm_pci_msgbuf *mb, uint32_t ring_idx,
 		cv_broadcast(&mb->dcmd_cv);
 		mtx_unlock(&mb->dcmd_mtx);
 		mb->stat_dcmd_rx++;
-		MDPRINTF(mb, 0,
+		BWFM_MB_DPRINTF(mb,
 		    "msgbuf: IOCTL_CMPLT trans=%u status=%d resp_len=%u\n",
 		    le16toh(ioctl->trans_id),
 		    (int)mb->dcmd_resp_status, mb->dcmd_resp_len);
@@ -2652,7 +2650,7 @@ msgbuf_process_ctrl_msg(struct bwfm_pci_msgbuf *mb, uint32_t ring_idx,
 	case BWFM_MSGBUF_TYPE_GEN_STATUS:
 	case BWFM_MSGBUF_TYPE_RING_STATUS:
 	case BWFM_MSGBUF_TYPE_IOCTLPTR_REQ_ACK:
-		MDPRINTF(mb, 0,
+		BWFM_MB_DPRINTF(mb,
 		    "msgbuf: ctrl msg type 0x%02x (ignored, first-light)\n",
 		    hdr->msgtype);
 		break;
@@ -2963,8 +2961,7 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 		uint32_t posted;
 		(void)msgbuf_event_refill(mb);
 		posted = mb->cur_eventbuf;
-		MDPRINTF(mb, 0,
-		    "msgbuf: posted %u/%u event buffers\n",
+		BWFM_MB_DPRINTF(mb, "msgbuf: posted %u/%u event buffers\n",
 		    posted, mb->max_eventbuf);
 		if (posted == 0) {
 			/*
@@ -2988,8 +2985,7 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 		msgbuf_rx_refill(mb);
 		posted = mb->cur_rxbufpost - posted;
 		mtx_unlock(&mb->rings[BWFM_D2H_MSGRING_RX_COMPLETE].lock);
-		MDPRINTF(mb, 0,
-		    "msgbuf: posted %u/%u rx data buffers\n",
+		BWFM_MB_DPRINTF(mb, "msgbuf: posted %u/%u rx data buffers\n",
 		    posted, mb->max_rxbufpost);
 	}
 

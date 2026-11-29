@@ -24,6 +24,7 @@
 #include <net80211/ieee80211_var.h>
 
 #include "bwfmreg.h"
+#include "bwfm_debug.h"
 #include <net80211/ieee80211_fullmac.h>
 
 struct bwfm_softc;
@@ -190,7 +191,7 @@ struct bwfm_softc {
 	struct ieee80211com		 sc_ic;	/* net80211 common state */
 	device_t			 sc_dev;	/* backing device */
 	const struct bwfm_bus_ops	*sc_bus_ops;	/* transport operations table */
-	int				 sc_debug;	/* debug verbosity level */
+	int				 sc_debug;	/* BWFM_DEBUG_* mask */
 	bool				 sc_ic_attached;	/* net80211 attach done */
 	bool				 sc_dying;	/* detach in progress */
 	bool				 sc_tasks_inited;	/* TASK_INITs done */
@@ -370,19 +371,6 @@ struct bwfm_softc {
 	uint8_t				 sc_wpa_pmk_raw[32];
 	bool				 sc_wpa_pmk_raw_set;
 };
-
-/*
- * Debug levels: gated on sc->sc_debug via the per-instance
- * dev.bwfm.<n>.debug sysctl.  Level 0 prints milestones and errors;
- * level 1 adds protocol traces (newstate, event-header summaries);
- * level 2 adds high-volume data-path noise; level 3 is the
- * everything-bucket for protocol forensics.  Lower-level prints
- * outrank higher: a DPRINTF(level=1, ...) fires when sc_debug >= 1.
- */
-#define	DPRINTF(sc, level, ...)	do {					\
-	if ((sc)->sc_debug >= (level))					\
-		device_printf((sc)->sc_dev, __VA_ARGS__);		\
-} while (0)
 
 MALLOC_DECLARE(M_BWFM);
 

@@ -1,3 +1,5 @@
+/*	$OpenBSD: if_bwfm_sdio.h,v 1.3 2020/03/06 09:28:40 patrick Exp $	*/
+/*	$OpenBSD: if_bwfm_sdio.c,v 1.44 2022/04/06 18:59:30 naddy Exp $	*/
 /*-
  * SPDX-License-Identifier: BSD-2-Clause AND ISC
  *

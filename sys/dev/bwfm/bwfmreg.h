@@ -1,3 +1,4 @@
+/*	$OpenBSD: bwfmreg.h,v 1.26 2022/03/04 22:34:41 kettenis Exp $	*/
 /*-
  * SPDX-License-Identifier: BSD-2-Clause AND ISC
  *

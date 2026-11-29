@@ -334,7 +334,7 @@ struct bwfm_pci_core {
 #define	BWFM_PCI_SNAP_BASE	0x80
 
 struct bwfm_pci_softc {
-	struct bwfm_softc	 bus_sc;
+	struct bwfm_softc	 bus_sc;	/* shared core state, first */
 	device_t		 sc_dev;
 
 	struct resource		*sc_bar0;
@@ -446,15 +446,9 @@ struct bwfm_pci_softc {
 
 #define	SC_TO_PCI(sc)	__containerof((sc), struct bwfm_pci_softc, bus_sc)
 
-/*
- * Silent-by-default trace print keyed on the shared bwfm_softc's sc_debug.
- * Argument is a `struct bwfm_pci_softc *` so callers don't have to spell
- * out `&sc->bus_sc` at each site.  level==0 fires when sc_debug > 0.
- */
-#define	PDPRINTF(pci_sc, level, ...)	do {				\
-	if ((pci_sc)->bus_sc.sc_debug > (level))			\
-		device_printf((pci_sc)->sc_dev, __VA_ARGS__);		\
-} while (0)
+/* PCIe trace, shown when BWFM_DEBUG_PCI is set.  Takes the PCIe softc. */
+#define	BWFM_PCI_DPRINTF(pci_sc, ...)	\
+	BWFM_DPRINTF(&(pci_sc)->bus_sc, BWFM_DEBUG_PCI, __VA_ARGS__)
 
 /* ------------------------------------------------------------------
  * Apple platform unlock.
@@ -849,7 +843,7 @@ bwfm_pci_walk_cores(struct bwfm_pci_softc *sc)
 
 	eromptr = bwfm_pci_read_core32(sc,
 	    BWFM_BACKPLANE_CHIPCOMMON + BWFM_CC_REG_EROMPTR);
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "core_walk: ChipCommon[0xfc] EROM pointer = 0x%08x\n", eromptr);
 	if (eromptr == 0 || eromptr == 0xffffffffU) {
 		device_printf(sc->sc_dev,
@@ -864,7 +858,7 @@ bwfm_pci_walk_cores(struct bwfm_pci_softc *sc)
 		v1 = bwfm_pci_erom_next(sc, &addr);
 		type = v1 & BWFM_EROM_DESC_TYPE_MSK;
 		if (type == BWFM_EROM_DESC_EOT) {
-			PDPRINTF(sc, 0,
+			BWFM_PCI_DPRINTF(sc,
 			    "core_walk: EOT at EROM offset 0x%x\n",
 			    addr - 4 - eromptr);
 			break;
@@ -962,15 +956,13 @@ bwfm_pci_walk_cores(struct bwfm_pci_softc *sc)
 		sc->sc_cores[sc->sc_ncores].wrap = wrap;
 		sc->sc_ncores++;
 
-		PDPRINTF(sc, 0,
-		    "core_walk: %2d. %-12s id=0x%03x rev=%u "
+		BWFM_PCI_DPRINTF(sc, "core_walk: %2d. %-12s id=0x%03x rev=%u "
 		    "base=0x%08x wrap=0x%08x\n",
 		    sc->sc_ncores, bwfm_pci_core_name(id), id, rev,
 		    base, wrap);
 	}
 eot:
-	PDPRINTF(sc, 0,
-	    "core_walk: %d core(s) recorded\n", sc->sc_ncores);
+	BWFM_PCI_DPRINTF(sc, "core_walk: %d core(s) recorded\n", sc->sc_ncores);
 	return (0);
 }
 
@@ -1170,7 +1162,7 @@ bwfm_pci_core_enable(struct bwfm_pci_softc *sc, uint16_t coreid,
 			break;
 		DELAY(50);
 	}
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "core_enable: %s RESET_CTL = 0x%08x after %d poll(s)\n",
 	    bwfm_pci_core_name(coreid), v, count);
 
@@ -1180,8 +1172,7 @@ bwfm_pci_core_enable(struct bwfm_pci_softc *sc, uint16_t coreid,
 	    postreset | BWFM_BCMA_IOCTL_CLK);
 	v = bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
-	PDPRINTF(sc, 0,
-	    "core_enable: %s IOCTL after write = 0x%08x\n",
+	BWFM_PCI_DPRINTF(sc, "core_enable: %s IOCTL after write = 0x%08x\n",
 	    bwfm_pci_core_name(coreid), v);
 
 	return (0);
@@ -1239,7 +1230,7 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 	uint32_t rambase = sc->sc_chip ? sc->sc_chip->rambase :
 	    BWFM_PCI_RAMBASE_43602;
 	rstvec = bus_space_read_4(sc->sc_bar2_t, sc->sc_bar2_h, rambase);
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "armcr4_release: firmware[0] (rstvec value) = 0x%08x "
 	    "(rambase=0x%x)\n", rstvec, rambase);
 	}
@@ -1319,7 +1310,7 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 	reset = bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "armcr4_release: ARM-CR4 running.  IOCTL=0x%08x RESET_CTL=0x%08x "
 	    "rstvec=0x%08x\n", ioctl, reset, rstvec);
 	return (0);
@@ -1359,7 +1350,7 @@ bwfm_pci_ramsize_query(struct bwfm_pci_softc *sc, uint32_t *ramsize_p)
 	nab = cap & BWFM_ARMCR4_TCBANB_MASK;
 	nbb = (cap & BWFM_ARMCR4_TCBBNB_MASK) >> BWFM_ARMCR4_TCBBNB_SHIFT;
 	totb = nab + nbb;
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "ramsize_query: ARM-CR4 CAP=0x%08x A-banks=%u B-banks=%u total=%u\n",
 	    cap, nab, nbb, totb);
 
@@ -1372,7 +1363,7 @@ bwfm_pci_ramsize_query(struct bwfm_pci_softc *sc, uint32_t *ramsize_p)
 		blksize = (info & BWFM_ARMCR4_BLK_1K_MASK) ?
 		    1024 : BWFM_ARMCR4_BSZ_MULT;
 		memsize += ((info & BWFM_ARMCR4_BSZ_MASK) + 1) * blksize;
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "ramsize_query:   bank %u INFO=0x%08x blk=%u "
 		    "size=%u running total=%u\n",
 		    idx, info, blksize,
@@ -1388,8 +1379,7 @@ bwfm_pci_ramsize_query(struct bwfm_pci_softc *sc, uint32_t *ramsize_p)
 		return (EIO);
 	}
 	*ramsize_p = memsize;
-	PDPRINTF(sc, 0,
-	    "ramsize_query: total RAM = %u bytes (0x%x)\n",
+	BWFM_PCI_DPRINTF(sc, "ramsize_query: total RAM = %u bytes (0x%x)\n",
 	    memsize, memsize);
 	return (0);
 }
@@ -1471,13 +1461,13 @@ bwfm_pci_nvram_inject(struct bwfm_pci_softc *sc)
 	seed_bytes_off = seed_footer_off - BWFM_PCI_RANDOM_SEED_LENGTH;
 
 	if (use_seed) {
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "nvram_inject: nvram=%u@BAR2+0x%x trailer@BAR2+0x%x "
 		    "seed_footer@BAR2+0x%x seed_bytes(256)@BAR2+0x%x\n",
 		    nvram_len, off, rambase + ramsize - 4,
 		    seed_footer_off, seed_bytes_off);
 	} else {
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "nvram_inject: writing %u bytes (padded %u) at BAR2+0x%x; "
 		    "trailer at BAR2+0x%x\n",
 		    nvram_len, nvram_len_padded, off,
@@ -1628,7 +1618,7 @@ bwfm_pci_exit_download_state(struct bwfm_pci_softc *sc)
 	v = bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "exit_download_state: SOCRAM resetcore complete (IOCTL=0x%08x)\n",
 	    v);
 	return (0);
@@ -1748,7 +1738,7 @@ bwfm_pci_pmu_dep_apply(struct bwfm_pci_softc *sc, const char *tag,
 
 	if (res_mask == 0)
 		return;
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "pmu_init: %s[%d] res_mask=0x%08x action=%u dep_mask=0x%08x\n",
 	    tag, idx, res_mask, action, dep_mask);
 	for (bit = 0; bit < nres && bit < 32; bit++) {
@@ -1763,7 +1753,7 @@ bwfm_pci_pmu_dep_apply(struct bwfm_pci_softc *sc, const char *tag,
 		default:   new = cur; break;
 		}
 		bwfm_pci_pmu_write(sc, BWFM_CC_PMU_RES_DEP_MASK, new);
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "pmu_init: %s[%d] res %2d: DEP 0x%08x -> 0x%08x\n",
 		    tag, idx, bit, cur, new);
 	}
@@ -1802,12 +1792,11 @@ bwfm_pci_pmu_init_43602(struct bwfm_pci_softc *sc)
 
 	reg = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_CAP);
 	nres = (reg >> 8) & 0x1f;
-	PDPRINTF(sc, 0,
-	    "pmu_init: pmucap=0x%08x pmurev=%u num_res=%d\n",
+	BWFM_PCI_DPRINTF(sc, "pmu_init: pmucap=0x%08x pmurev=%u num_res=%d\n",
 	    reg, reg & 0xff, nres);
 	reg = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_MIN_RES_MASK);
 	val = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_MAX_RES_MASK);
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "pmu_init: min_res_mask=0x%08x max_res_mask=0x%08x (before)\n",
 	    reg, val);
 
@@ -1818,7 +1807,7 @@ bwfm_pci_pmu_init_43602(struct bwfm_pci_softc *sc)
 		updn = e[4] | (e[5] << 8) | (e[6] << 16) | (e[7] << 24);
 		if (resnum == 0)
 			continue;
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "pmu_init: updown[%d] res %u updn=0x%08x\n",
 		    i, resnum, updn);
 		bwfm_pci_pmu_write(sc, BWFM_CC_PMU_RES_TABLE_SEL, resnum);
@@ -1849,12 +1838,11 @@ bwfm_pci_pmu_init_43602(struct bwfm_pci_softc *sc)
 
 	reg = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_MIN_RES_MASK);
 	val = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_MAX_RES_MASK);
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "pmu_init: min_res_mask=0x%08x max_res_mask=0x%08x (after)\n",
 	    reg, val);
 	reg = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_RES_STATE);
-	PDPRINTF(sc, 0,
-	    "pmu_init: res_state=0x%08x (after)\n", reg);
+	BWFM_PCI_DPRINTF(sc, "pmu_init: res_state=0x%08x (after)\n", reg);
 
 	return (0);
 }
@@ -1901,7 +1889,7 @@ bwfm_pci_pll_init_43602(struct bwfm_pci_softc *sc)
 
 	/* Broadcom leaves the PLL alone once the HT clock is up. */
 	if (bwfm_pci_pmu_read(sc, BWFM_CC_CLK_CTL_ST) & BWFM_CC_CLK_HAVEHT) {
-		PDPRINTF(sc, 0, "pll_init: HT clock up, PLL left as is\n");
+		BWFM_PCI_DPRINTF(sc, "pll_init: HT clock up, PLL left as is\n");
 		return (0);
 	}
 
@@ -1916,7 +1904,7 @@ bwfm_pci_pll_init_43602(struct bwfm_pci_softc *sc)
 		    pll_writes[i].idx);
 		(void)bwfm_pci_pmu_read(sc, BWFM_CC_PMU_PLLCONTROL_ADDR);
 		readback = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_PLLCONTROL_DATA);
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "pll_init: PLLCONTROL[%u] wrote 0x%08x, readback 0x%08x\n",
 		    pll_writes[i].idx, pll_writes[i].val, readback);
 	}
@@ -1930,13 +1918,13 @@ bwfm_pci_pll_init_43602(struct bwfm_pci_softc *sc)
 	 */
 	{
 		uint32_t pmu_ctl = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_CTRL);
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "pll_init: PMU_CTL before = 0x%08x\n", pmu_ctl);
 		bwfm_pci_pmu_write(sc, BWFM_CC_PMU_CTRL, pmu_ctl | 0x400);
 		(void)bwfm_pci_pmu_read(sc, BWFM_CC_PMU_CTRL);
 		DELAY(100);
 		readback = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_CTRL);
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "pll_init: PMU_CTL after |= 0x400 = 0x%08x (self-clears)\n",
 		    readback);
 	}
@@ -1978,7 +1966,7 @@ bwfm_pci_wait_fw_ready(struct bwfm_pci_softc *sc, uint32_t ramsize,
 		 */
 		if (sharedram_addr >= rambase &&
 		    sharedram_addr < rambase + ramsize) {
-			PDPRINTF(sc, 0,
+			BWFM_PCI_DPRINTF(sc,
 			    "wait_fw_ready: FW alive after %d ms, "
 			    "sharedram_addr=0x%08x\n",
 			    (i + 1) * 50, sharedram_addr);
@@ -2041,7 +2029,8 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
  * quarter-second pauses either side are settle time for the chip.
  */
 #define BRINGUP_STEP(n, name, expr) do {                                  \
-	PDPRINTF(sc, 0, "bringup: step %d " name " STARTING\n", (n));      \
+	BWFM_PCI_DPRINTF(sc,                                              \
+	    "bringup: step %d " name " STARTING\n", (n));                 \
 	pause("bringup", hz / 4);                                         \
 	rc = (expr);                                                      \
 	if (rc != 0) {                                                    \
@@ -2049,7 +2038,8 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 		    "bringup: step %d " name " FAILED rc=%d\n", (n), rc); \
 		goto fail;                                                \
 	}                                                                 \
-	PDPRINTF(sc, 0, "bringup: step %d " name " DONE\n", (n));          \
+	BWFM_PCI_DPRINTF(sc,                                              \
+	    "bringup: step %d " name " DONE\n", (n));                     \
 	pause("bringup", hz / 4);                                         \
 } while (0)
 
@@ -2094,14 +2084,14 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 		 * Other chip families: skip PMU + PLL init entirely.
 		 * Chip defaults are expected to be usable.
 		 */
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "bringup: step 4 pmu_init + pll_init SKIPPED "
 		    "(no chip-specific tables ported)\n");
 	}
 
 	BRINGUP_STEP(4, "ramsize_query", bwfm_pci_ramsize_query(sc, &ramsize));
 	sc->sc_fw_ramsize = ramsize;
-	PDPRINTF(sc, 0, "bringup: TCM ramsize=0x%x (cached)\n", ramsize);
+	BWFM_PCI_DPRINTF(sc, "bringup: TCM ramsize=0x%x (cached)\n", ramsize);
 
 	if (sc->sc_devid == BWFM_PCI_DEVICE_BCM43602) {
 		BRINGUP_STEP(5, "enter_download_state (BANKIDX 5,7 zero)",
@@ -2134,7 +2124,7 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 	 * changes).  sysmem_reset_pre in step 5 already does the SOCRAM
 	 * resetcore, before the copy.
 	 */
-	PDPRINTF(sc, 0, "bringup: step 7 exit_download_state SKIPPED "
+	BWFM_PCI_DPRINTF(sc, "bringup: step 7 exit_download_state SKIPPED "
 	    "(post-fw SOCRAM reset destroys TCM contents)\n");
 	BRINGUP_STEP(8, "nvram_inject", bwfm_pci_nvram_inject(sc));
 	/* cold_reattach turns bus mastering off; the firmware needs it. */
@@ -2147,13 +2137,13 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 #undef BRINGUP_STEP
 
 	atomic_store_bool(&sc->sc_fw_running, true);
-	PDPRINTF(sc, 0, "bringup: SUCCESS - chip warm, FW alive\n");
+	BWFM_PCI_DPRINTF(sc, "bringup: SUCCESS - chip warm, FW alive\n");
 	return (0);
 
 fail:
 	device_printf(dev,
 	    "bringup: FAILED rc=%d.  Chip may be in partial state; "
-	    "set dev.bwfm_pci.%d.debug=1 and reload to see each step.\n",
+	    "set dev.bwfm_pci.%d.debug=0x400 and reload to see each step.\n",
 	    rc, device_get_unit(dev));
 	sc->sc_chip_alive = false;
 	return (rc);
@@ -2236,7 +2226,7 @@ bwfm_pci_enter_download_state(struct bwfm_pci_softc *sc)
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_ARMCR4_BANKPDA & BWFM_PCI_BAR0_WINDOW_OFF_MASK, 0);
 
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "enter_download: SOCRAM+ARM-CR4 clocks on; banks 5,7 powered up "
 	    "(BANKIDX/BANKPDA via ARM-CR4 @0x%08x)\n", cr4_base);
 	return (0);
@@ -2277,7 +2267,7 @@ bwfm_pci_enter_download_state_generic(struct bwfm_pci_softc *sc)
 		    "failed rc=%d\n", rc);
 		return (rc);
 	}
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "enter_download_generic: mem_core 0x%03x + ARM-CR4 halted OK\n",
 	    sc->sc_chip->mem_core);
 	return (0);
@@ -2336,7 +2326,7 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 
 	bar2_size = rman_get_size(sc->sc_bar2);
 	dst_off = sc->sc_chip ? sc->sc_chip->rambase : BWFM_PCI_RAMBASE_43602;
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "load_fw: BAR2=%ju bytes, rambase=0x%x, fw datasize=%zu\n",
 	    (uintmax_t)bar2_size, dst_off, fw->datasize);
 	if (dst_off + fw->datasize > bar2_size) {
@@ -2380,11 +2370,10 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 		uint8_t c = p[i];
 		verstr[i] = (c >= 0x20 && c < 0x7f) ? c : '.';
 	}
-	PDPRINTF(sc, 0,
+	BWFM_PCI_DPRINTF(sc,
 	    "load_fw: blob %zu bytes, reset vector 0x%08x, dst BAR2+0x%x\n",
 	    fw->datasize, resetintr, dst_off);
-	PDPRINTF(sc, 0,
-	    "load_fw: tail strings: %s\n", verstr);
+	BWFM_PCI_DPRINTF(sc, "load_fw: tail strings: %s\n", verstr);
 
 	src = (const uint32_t *)fw->data;
 	nwords = fw->datasize / 4;
@@ -2438,8 +2427,7 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 		}
 	}
 
-	PDPRINTF(sc, 0,
-	    "load_fw: %s (%d spot-check mismatch(es))\n",
+	BWFM_PCI_DPRINTF(sc, "load_fw: %s (%d spot-check mismatch(es))\n",
 	    mismatches == 0 ? "upload verified" : "upload FAILED",
 	    mismatches);
 
@@ -2720,8 +2708,7 @@ bwfm_pci_attach_sysctls(struct bwfm_pci_softc *sc)
 	SYSCTL_ADD_PROC(ctx, list, OID_AUTO, "debug",
 	    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, &sc->bus_sc.sc_debug, 0,
 	    bwfm_pci_sysctl_int_atomic, "I",
-	    "Verbosity level for DPRINTF chatter (0=silent, 1=attach info, "
-	    "2=proto trace, 3=data-path, 4=register poke).");
+	    "Debug mask of BWFM_DEBUG_* bits (bwfmvar.h), 0 = off");
 	SYSCTL_ADD_PROC(ctx, list, OID_AUTO, "net80211_detach",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    bwfm_pci_sysctl_net80211_detach, "I",
@@ -3281,6 +3268,7 @@ bwfm_pci_attach(device_t dev)
 	int error;
 
 	sc->sc_dev = dev;
+	sc->bus_sc.sc_dev = dev;
 	sc->sc_devid = pci_get_device(dev);
 	sc->sc_revid = pci_get_revid(dev);
 	sc->sc_chip = bwfm_pci_chip_lookup(sc->sc_devid);
@@ -3325,8 +3313,7 @@ bwfm_pci_attach(device_t dev)
 		if (pstate_before != PCI_POWERSTATE_D0) {
 			pci_set_powerstate(dev, PCI_POWERSTATE_D0);
 			DELAY(10000);
-			PDPRINTF(sc, 0,
-			    "power state: %s -> D0 (%s)\n",
+			BWFM_PCI_DPRINTF(sc, "power state: %s -> D0 (%s)\n",
 			    pstate_before == PCI_POWERSTATE_D1 ? "D1" :
 			    pstate_before == PCI_POWERSTATE_D2 ? "D2" :
 			    pstate_before == PCI_POWERSTATE_D3 ? "D3" :
@@ -3348,7 +3335,7 @@ bwfm_pci_attach(device_t dev)
 	pci_enable_io(dev, SYS_RES_MEMORY);
 	{
 		uint16_t cmd = pci_read_config(dev, PCIR_COMMAND, 2);
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "PCI command 0x%04x (busmaster=%d, mem=%d, io=%d)\n",
 		    cmd,
 		    (cmd & PCIM_CMD_BUSMASTEREN) ? 1 : 0,
@@ -3481,7 +3468,7 @@ bwfm_pci_attach(device_t dev)
 			    (cmd & PCIM_CMD_MEMEN) != 0);
 		}
 
-		PDPRINTF(sc, 0,
+		BWFM_PCI_DPRINTF(sc,
 		    "attach: warm sequence complete (APPU + dstate_cycle + "
 		    "chip_probe).\n");
 	}

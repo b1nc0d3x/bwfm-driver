@@ -95,7 +95,7 @@
 #include <sys/sx.h>
 
 struct bwfm_sdio_softc {
-	struct bwfm_softc	 bsc_base;	/* must be first */
+	struct bwfm_softc	 bus_sc;	/* shared core state, first */
 	device_t		 sc_dev;	/* the sdio func1 child */
 	device_t		 sc_f2_dev;	/* sdio func2 child (SDPCM
 						 * data path); attached by
@@ -217,13 +217,8 @@ struct bwfm_sdio_f2_softc {
 };
 
 /*
- * DPRINTF(&sc->bsc_base, level, ...) comes from bwfmvar.h and is gated
- * on sc_debug in the embedded bwfm_softc, exposed as dev.bwfm.N.debug,
- * so it behaves the same on the USB, PCI and SDIO transports:
- *   0 = silent (default)
- *   1 = milestones (attach checkpoints, chip-id, firmware load steps)
- *   2 = protocol (each CMD52/CMD53 + BCDC header)
- *   3 = per-frame / hex dumps
+ * BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO, ...) comes from bwfmvar.h
+ * and is gated on the dev.bwfm.N.debug mask, the same on every bus.
  */
 
 /*
@@ -328,7 +323,7 @@ bwfm_sdio_kso_enable(struct bwfm_sdio_softc *sc)
 		err = sdio_read_byte(sc->sc_dev, SBSDIO_FUNC1_SLEEPCSR,
 		    &sleepcsr);
 		if (err == 0 && (sleepcsr & want) == want) {
-			DPRINTF(&sc->bsc_base, 1,
+			BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 			    "KSO enabled after %d retries "
 			    "(SLEEPCSR=0x%02x)\n", retries, sleepcsr);
 			return (0);
@@ -402,7 +397,7 @@ bwfm_sdio_buscoreprep(struct bwfm_sdio_softc *sc)
 		    "after %d ms)\n", clkval, retries);
 		return (ETIMEDOUT);
 	}
-	DPRINTF(&sc->bsc_base, 1,
+	BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 	    "ALP available after %d ms (CHIPCLKCSR=0x%02x)\n",
 	    retries, clkval);
 
@@ -430,7 +425,7 @@ bwfm_sdio_buscoreprep(struct bwfm_sdio_softc *sc)
 		return (err);
 	}
 
-	DPRINTF(&sc->bsc_base, 1,
+	BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 	    "buscoreprep done: chip locked on ALP, pull-ups off\n");
 	return (0);
 }
@@ -580,7 +575,8 @@ bwfm_sdio_enable_func1(struct bwfm_sdio_softc *sc)
 		    "F1 enable: CCCR.IO_EN read failed err=%d\n", err);
 		return (err);
 	}
-	DPRINTF(&sc->bsc_base, 2, "CCCR.IO_EN before F1 enable: 0x%02x\n",
+	BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
+	    "CCCR.IO_EN before F1 enable: 0x%02x\n",
 	    io_en);
 
 	io_en |= SDIO_FUNC_ENABLE_1;
@@ -600,7 +596,7 @@ bwfm_sdio_enable_func1(struct bwfm_sdio_softc *sc)
 		err = sdio_cccr_read_byte(sc->sc_dev, SD_IO_CCCR_FN_READY,
 		    &io_ready);
 		if (err == 0 && (io_ready & SDIO_FUNC_READY_1) != 0) {
-			DPRINTF(&sc->bsc_base, 1,
+			BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 			    "F1 ready after %d ms (CCCR.IO_READY=0x%02x)\n",
 			    retries, io_ready);
 			goto set_blksize;
@@ -645,7 +641,7 @@ set_blksize:
 			    err);
 			return (err);
 		}
-		DPRINTF(&sc->bsc_base, 1,
+		BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 		    "F1 FBR.IOBLKSZ programmed to %u\n", blksize);
 	}
 	return (0);
@@ -725,7 +721,7 @@ bwfm_sdio_set_backplane(struct bwfm_sdio_softc *sc, uint32_t chip_addr)
 			goto fail;
 	}
 	sc->sc_sbwad = newbase;
-	DPRINTF(&sc->bsc_base, 2,
+	BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 	    "backplane window set to base 0x%08x for chip_addr 0x%08x\n",
 	    newbase, chip_addr);
 	return (0);
@@ -763,7 +759,7 @@ bwfm_sdio_bp_write32(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
 		    "failed err=%d\n", chip_addr, sdio_off, val, err);
 		return (err);
 	}
-	DPRINTF(&sc->bsc_base, 2,
+	BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 	    "bp_write32 chip_addr=0x%08x = 0x%08x\n", chip_addr, val);
 	return (0);
 }
@@ -801,7 +797,7 @@ bwfm_sdio_bp_read32(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
 		return (err);
 	}
 	*valp = le32toh(val);
-	DPRINTF(&sc->bsc_base, 2,
+	BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 	    "bp_read32 chip_addr=0x%08x = 0x%08x\n", chip_addr, *valp);
 	return (0);
 }
@@ -1689,8 +1685,8 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	 * Publish the fw basename so bwfm.c's CLM-blob upload path can
 	 * request the per-chip blob instead of a hardcoded name.
 	 */
-	snprintf(sc->bsc_base.sc_fw_basename,
-	    sizeof(sc->bsc_base.sc_fw_basename),
+	snprintf(sc->bus_sc.sc_fw_basename,
+	    sizeof(sc->bus_sc.sc_fw_basename),
 	    "brcmfmac%s-sdio", r->fw_name);
 
 	if (!do_upload) {
@@ -2513,7 +2509,7 @@ static int
 bwfm_sdio_iovar_xfer(struct bwfm_sdio_softc *sc, uint8_t *req, size_t reqlen,
     struct mbuf **respp)
 {
-	struct bwfm_softc *bsc = &sc->bsc_base;
+	struct bwfm_softc *bsc = &sc->bus_sc;
 	bool serial;
 	int err;
 
@@ -2858,11 +2854,11 @@ bwfm_sdio_event_rx_worker(void *arg, int pending __unused)
 		mtx_unlock(&sc->sc_event_rx_mtx);
 		if (m == NULL)
 			break;
-		if (bwfm_sdio_evrx_deliver && sc->bsc_base.sc_ic_attached) {
+		if (bwfm_sdio_evrx_deliver && sc->bus_sc.sc_ic_attached) {
 			bool ev = (m->m_flags & M_PROTO1) != 0;
 
 			m->m_flags &= ~M_PROTO1;
-			bwfm_rx_frame(&sc->bsc_base, m, ev);
+			bwfm_rx_frame(&sc->bus_sc, m, ev);
 		}
 		else
 			m_freem(m);
@@ -2877,7 +2873,7 @@ bwfm_sdio_event_rx(void *arg, const void *body, size_t paylen,
 	struct bwfm_sdio_softc *sc = arg;
 	struct mbuf *m;
 
-	if (!sc->bsc_base.sc_ic_attached)
+	if (!sc->bus_sc.sc_ic_attached)
 		return;
 	/*
 	 * bwfm_rx_frame -> bwfm_handle_event reads `p + evpos` with
@@ -2918,7 +2914,7 @@ bwfm_sdio_event_handler(void *arg, const struct bwfm_event_msg *msg,
 	struct bwfm_sdio_softc *sc = arg;
 
 	/* Debug output only; printing every event stalls receive. */
-	if (sc->bsc_base.sc_debug < 1)
+	if ((sc->bus_sc.sc_debug & BWFM_DEBUG_EVENT) == 0)
 		return;
 	if (msg->event_type == BWFM_E_TYPE_ESCAN_RESULT) {
 		bwfm_sdio_print_escan_result(sc, msg->status, data, datalen);
@@ -3260,8 +3256,8 @@ bwfm_sdio_dcmd_get(struct bwfm_sdio_softc *sc, uint32_t cmd_id, void *buf,
 /*
  * dev.bwfm.0.net80211_attach=1: bring up the net80211 ifnet.
  *
- * It captures cur_etheraddr into bsc_base.sc_macaddr (bwfm_attach
- * copies this into ic_macaddr), sets bsc_base.sc_dev so bwfm.c has a
+ * It captures cur_etheraddr into bus_sc.sc_macaddr (bwfm_attach
+ * copies this into ic_macaddr), sets bus_sc.sc_dev so bwfm.c has a
  * device handle, and calls bwfm_attach(), which runs
  * ieee80211_ifattach and installs the ic_vap_create / scan / transmit
  * hooks.
@@ -3341,7 +3337,7 @@ bwfm_sdio_net80211_attach_now(struct bwfm_sdio_softc *sc)
 	uint8_t mac[6] = { 0 };
 	int err;
 
-	if (sc->bsc_base.sc_ic_attached) {
+	if (sc->bus_sc.sc_ic_attached) {
 		device_printf(sc->sc_dev,
 		    "net80211_attach: ic already attached\n");
 		return (EALREADY);
@@ -3362,8 +3358,8 @@ bwfm_sdio_net80211_attach_now(struct bwfm_sdio_softc *sc)
 		    err);
 		return (err);
 	}
-	memcpy(sc->bsc_base.sc_macaddr, mac, sizeof(mac));
-	sc->bsc_base.sc_dev = sc->sc_dev;
+	memcpy(sc->bus_sc.sc_macaddr, mac, sizeof(mac));
+	sc->bus_sc.sc_dev = sc->sc_dev;
 
 	device_printf(sc->sc_dev,
 	    "net80211_attach: bwfm_attach with MAC "
@@ -3371,9 +3367,9 @@ bwfm_sdio_net80211_attach_now(struct bwfm_sdio_softc *sc)
 	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
 	sx_xlock(&sc->sc_chip_sx);
-	bwfm_regulatory_init(&sc->bsc_base);
+	bwfm_regulatory_init(&sc->bus_sc);
 	sx_xunlock(&sc->sc_chip_sx);
-	err = bwfm_attach(&sc->bsc_base);
+	err = bwfm_attach(&sc->bus_sc);
 	if (err != 0) {
 		device_printf(sc->sc_dev,
 		    "net80211_attach: bwfm_attach failed err=%d\n", err);
@@ -3385,7 +3381,7 @@ bwfm_sdio_net80211_attach_now(struct bwfm_sdio_softc *sc)
 	 * roam_off=1: as the USB transport does from its attach.
 	 */
 	sx_xlock(&sc->sc_chip_sx);
-	bwfm_runtime_iovars(&sc->bsc_base);
+	bwfm_runtime_iovars(&sc->bus_sc);
 	sx_xunlock(&sc->sc_chip_sx);
 
 	device_printf(sc->sc_dev, "net80211_attach: ic attached\n");
@@ -3425,7 +3421,7 @@ bwfm_sdio_eapol_done(struct bwfm_sdio_softc *sc, bool eapol)
 {
 	if (!eapol)
 		return;
-	bwfm_eapol_sent(&sc->bsc_base);
+	bwfm_eapol_sent(&sc->bus_sc);
 	mtx_lock(&sc->sc_tx_mtx);
 	if (sc->sc_tx_eapol > 0 && --sc->sc_tx_eapol == 0)
 		wakeup(&sc->sc_tx_eapol);
@@ -3448,7 +3444,7 @@ bwfm_sdio_tx_task(void *arg, int pending __unused)
 		if (m == NULL)
 			break;
 		eapol = bwfm_mbuf_is_eapol(m);
-		if (sc->bsc_base.sc_dying || sc->sc_sdpcm == NULL ||
+		if (sc->bus_sc.sc_dying || sc->sc_sdpcm == NULL ||
 		    sc->sc_f2_dev == NULL) {
 			m_freem(m);
 			bwfm_sdio_eapol_done(sc, eapol);
@@ -3471,7 +3467,7 @@ bwfm_sdio_tx_task(void *arg, int pending __unused)
 			pause("bwfmcr", 1);
 		}
 		if (w == hz)
-			DPRINTF(&sc->bsc_base, 0,
+			device_printf(sc->sc_dev,
 			    "tx: no credit from the firmware after 1 s; "
 			    "sending anyway\n");
 		sx_xlock(&sc->sc_chip_sx);
@@ -3553,7 +3549,7 @@ bwfm_sdio_stop(struct bwfm_softc *sc)
 /*
  * bus_ops bridge: route bwfm.c's iovar/dcmd dispatch through the
  * SDIO transport wrappers.  Casts bwfm_softc back to bwfm_sdio_softc
- * (bsc_base is the first member, so the pointer is identical).
+ * (bus_sc is the first member, so the pointer is identical).
  */
 static int
 bwfm_sdio_bus_iovar_get(struct bwfm_softc *bsc, const char *name,
@@ -3709,7 +3705,8 @@ bwfm_sdio_hostmail(struct bwfm_sdio_softc *sc)
 		(void)bwfm_sdio_bp_write32(sc,
 		    sd->base + BWFM_SD_REG_TOSBMAILBOX, BWFM_SMB_INT_ACK);
 		clr |= BWFM_I_HMB_HOST_INT;
-		DPRINTF(&sc->bsc_base, 1, "hostmail: data=0x%08x%s%s%s\n",
+		BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
+		    "hostmail: data=0x%08x%s%s%s\n",
 		    hmb, (hmb & BWFM_TOHOSTMBOX_NAKHANDLED) ? " NAKHANDLED" : "",
 		    (hmb & BWFM_TOHOSTMBOX_FC) ? " FC" : "",
 		    (hmb & BWFM_TOHOSTMBOX_FWHALT) ? " FWHALT" : "");
@@ -3727,7 +3724,8 @@ bwfm_sdio_hostmail(struct bwfm_sdio_softc *sc)
 		fc = (now & (BWFM_I_HMB_FC_STATE | BWFM_I_HMB_FC_CHANGE)) != 0;
 		mtx_lock(&sc->sc_sdpcm->sp_lock);
 		if (sc->sc_sdpcm->fc_off != fc)
-			DPRINTF(&sc->bsc_base, 1, "flow control %s\n",
+			BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
+			    "flow control %s\n",
 			    fc ? "on (stop)" : "off (go)");
 		sc->sc_sdpcm->fc_off = fc;
 		mtx_unlock(&sc->sc_sdpcm->sp_lock);
@@ -3876,6 +3874,7 @@ bwfm_sdio_attach(device_t dev)
 	const struct bwfm_sdio_match *m;
 
 	sc->sc_dev = dev;
+	sc->bus_sc.sc_dev = dev;
 	sc->sc_sdio_bus = device_get_parent(dev);
 	sc->sc_manfid = sdio_get_manfid(dev);
 	sc->sc_prodid = sdio_get_prodid(dev);
@@ -3891,8 +3890,8 @@ bwfm_sdio_attach(device_t dev)
 	}
 	sc->sc_f2_dev = NULL;
 
-	sc->bsc_base.sc_dev = dev;
-	sc->bsc_base.sc_bus_ops = &bwfm_sdio_bus_ops;
+	sc->bus_sc.sc_dev = dev;
+	sc->bus_sc.sc_bus_ops = &bwfm_sdio_bus_ops;
 
 	/*
 	 * Publish ourselves so the F2 sibling driver (bwfm_sdio_f2) can
@@ -3939,16 +3938,16 @@ bwfm_sdio_attach(device_t dev)
 	 * attach.  Otherwise the bwfm_rx_frame -> bwfm_handle_event
 	 * path locks an uninitialised mutex and panics.
 	 */
-	mtx_init(&sc->bsc_base.sc_mtx, "bwfm", NULL, MTX_DEF);
-	mtx_init(&sc->bsc_base.sc_ctl_mtx, "bwfm-ctl", NULL, MTX_DEF);
-	TAILQ_INIT(&sc->bsc_base.sc_ctl_pending);
+	mtx_init(&sc->bus_sc.sc_mtx, "bwfm", NULL, MTX_DEF);
+	mtx_init(&sc->bus_sc.sc_ctl_mtx, "bwfm-ctl", NULL, MTX_DEF);
+	TAILQ_INIT(&sc->bus_sc.sc_ctl_pending);
 	/*
 	 * Seed the BCDC reqid to 1, as USB does.  reqid 0 is reserved
 	 * for event-shaped noise (bwfm_rxctl drops responses with id=0),
 	 * so a request sent with id 0 would have its reply dropped and
 	 * time out at 5 s.  Every ++sc_bcdc_reqid site also skips 0.
 	 */
-	sc->bsc_base.sc_bcdc_reqid = 1;
+	sc->bus_sc.sc_bcdc_reqid = 1;
 
 	/* EVENT rx delivery taskqueue + queue. */
 	mtx_init(&sc->sc_event_rx_mtx, "bwfm-evrx", NULL, MTX_DEF);
@@ -3987,22 +3986,20 @@ bwfm_sdio_attach(device_t dev)
 	    "%s wd", device_get_nameunit(dev));
 
 	/*
-	 * Expose dev.bwfm.N.debug for ad-hoc bring-up tracing.  Default
-	 * silent; bump with `sysctl dev.bwfm.0.debug=2` to follow CMD52
-	 * traffic without recompiling.  bsc_base.sc_debug is the same
-	 * field the USB and PCIe transports use.
+	 * dev.bwfm.N.debug: the BWFM_DEBUG_* mask, the same field the USB
+	 * and PCIe transports use.  0x200 follows the SDIO bus.
 	 */
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)),
-	    OID_AUTO, "debug", CTLFLAG_RWTUN, &sc->bsc_base.sc_debug, 0,
-	    "DPRINTF level: 0=silent 1=milestones 2=protocol 3=hex");
+	    OID_AUTO, "debug", CTLFLAG_RWTUN, &sc->bus_sc.sc_debug, 0,
+	    "Debug mask of BWFM_DEBUG_* bits (bwfmvar.h), 0 = off");
 
 	m = bwfm_sdio_lookup(sc->sc_prodid);
 	device_printf(dev,
 	    "matched %s: manfid=0x%04x prodid=0x%04x class=0x%02x blksize=%u\n",
 	    m != NULL ? m->name : "unknown",
 	    sc->sc_manfid, sc->sc_prodid, sc->sc_func_class, sc->sc_blksize);
-	DPRINTF(&sc->bsc_base, 1, "func_num=%u sdio_bus=%s\n",
+	BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO, "func_num=%u sdio_bus=%s\n",
 	    sc->sc_func_num, device_get_nameunit(sc->sc_sdio_bus));
 
 	/*
@@ -4039,9 +4036,9 @@ bwfm_sdio_autostart(void *arg)
 	int err, i;
 
 	for (i = 0; i < 100 && sc->sc_f2_dev == NULL &&
-	    !sc->bsc_base.sc_dying; i++)
+	    !sc->bus_sc.sc_dying; i++)
 		pause("brcmf2w", hz / 10);
-	if (sc->bsc_base.sc_dying)
+	if (sc->bus_sc.sc_dying)
 		goto out;
 	if (sc->sc_f2_dev == NULL) {
 		device_printf(sc->sc_dev,
@@ -4062,7 +4059,7 @@ bwfm_sdio_autostart(void *arg)
 		err = bwfm_sdio_release_cr4_now(sc);
 	}
 	sx_xunlock(&sc->sc_chip_sx);
-	if (err == 0 && !sc->bsc_base.sc_dying) {
+	if (err == 0 && !sc->bus_sc.sc_dying) {
 		step = "net80211_attach";
 		err = bwfm_sdio_net80211_attach_now(sc);
 	}
@@ -4086,7 +4083,7 @@ bwfm_sdio_detach(device_t dev)
 	bwfm_kproc_wait(&sc->sc_autostart_proc);
 
 	/* tell the AP we are going while the chip still answers */
-	bwfm_detach_leave(&sc->bsc_base);
+	bwfm_detach_leave(&sc->bus_sc);
 
 	/*
 	 * Stop the SDIO watchdog callout + task FIRST, before the
@@ -4126,7 +4123,7 @@ bwfm_sdio_detach(device_t dev)
 	 * mtx_destroy races an in-flight dcmd in mtx_sleep, which means
 	 * silent memory corruption or a panic.
 	 */
-	bwfm_transport_teardown(&sc->bsc_base);
+	bwfm_transport_teardown(&sc->bus_sc);
 
 	/* Drain + tear down the TX and EVENT rx taskqueues before
 	 * freeing anything bwfm_rx_frame might touch. */
@@ -4151,10 +4148,10 @@ bwfm_sdio_detach(device_t dev)
 	}
 	mtx_destroy(&sc->sc_event_rx_mtx);
 
-	mtx_destroy(&sc->bsc_base.sc_ctl_mtx);
-	mtx_destroy(&sc->bsc_base.sc_mtx);
+	mtx_destroy(&sc->bus_sc.sc_ctl_mtx);
+	mtx_destroy(&sc->bus_sc.sc_mtx);
 
-	sc->bsc_base.sc_bus_ops = NULL;
+	sc->bus_sc.sc_bus_ops = NULL;
 	bwfm_chip_free(&sc->sc_chip);
 	sc->sc_chip_ready = false;
 	sx_destroy(&sc->sc_ctl_sx);

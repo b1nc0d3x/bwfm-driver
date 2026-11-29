@@ -12,8 +12,8 @@
  * via bwfm_attach() and the bus_ops vtable; we call back through
  * sc->sc_bus_ops to push BCDC frames out to the chip.
  *
- * Design reference: OpenBSD sys/dev/ic/bwfm.c.  No source lines are
- * carried over; the protocol-level structure mirrors Patrick Wildt's
+ * Design reference: OpenBSD sys/dev/ic/bwfm.c rev 1.113.  No source
+ * lines are carried over; the protocol-level structure mirrors Patrick Wildt's
  * 2016-2017 work but the FreeBSD-native shape (taskqueue(9),
  * mtx + sx locks, ieee80211vap clone tracking, firmware(9) loader,
  * malloc(9) M_BWFM region) is original.
@@ -116,7 +116,7 @@ bwfm_join_busy_acquire(struct bwfm_softc *sc, const char *who)
 	if (!atomic_cmpset_int((volatile u_int *)&sc->sc_join_busy, 0, 1)) {
 		if (sc->sc_join_busy_ts != 0 &&
 		    now - sc->sc_join_busy_ts >= BWFM_JOIN_BUSY_TIMEOUT_S) {
-			DPRINTF(sc, 0,
+			device_printf(sc->sc_dev,
 			    "%s: stale join_busy after %llds: force-reset\n",
 			    who,
 			    (long long)(now - sc->sc_join_busy_ts));
@@ -312,7 +312,7 @@ bwfm_dcmd_get(struct bwfm_softc *sc, uint32_t cmd, void *buf, size_t *lenp)
 	}
 	*lenp = req.reply_actlen;
 	if (req.reply_flags & BWFM_BCDC_DCMD_ERROR) {
-		DPRINTF(sc, 0,
+		device_printf(sc->sc_dev,
 		    "dcmd_get cmd=%u BCME=%d\n", cmd, req.reply_status);
 		error = EIO;
 	} else
@@ -396,8 +396,7 @@ bwfm_dcmd_set(struct bwfm_softc *sc, uint32_t cmd, const void *buf, size_t len)
 		 * failures (rc=EIO from callers) point at the real cause
 		 * (e.g. BCME_UNSUPPORTED, BCME_BADARG, BCME_NOTFOUND).
 		 */
-		DPRINTF(sc, 0,
-		    "dcmd_set cmd=%u len=%zu BCME=%d\n",
+		device_printf(sc->sc_dev, "dcmd_set cmd=%u len=%zu BCME=%d\n",
 		    cmd, len, req.reply_status);
 		error = EIO;
 	} else
@@ -650,7 +649,7 @@ bwfm_add_scan_result(struct bwfm_softc *sc,
 	if (!BWFM_IC_UP(sc) || bwfm_bss_to_fmac(sc, bss, blen, rssi, &bb))
 		return;
 	/* flags 0x01: heard in a beacon, not a probe response */
-	if (sc->sc_debug > 0)
+	if ((sc->sc_debug & BWFM_DEBUG_SCAN) != 0)
 		device_printf(sc->sc_dev,
 		    "scan_result freq=%u rssi=%d ie_len=%zu bssid=%6D "
 		    "flags=0x%02x\n", bb.fb_chan_freq, (int)rssi, bb.fb_ielen,
@@ -695,7 +694,8 @@ bwfm_parse_escan_partial(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 			break;
 
 		rssi = (int16_t)le16toh((uint16_t)bss->rssi);
-		DPRINTF(sc, 1, "bss[%u]: ver=%u len=%u bssid=%02x:%02x:%02x:"
+		BWFM_DPRINTF(sc, BWFM_DEBUG_SCAN,
+		    "bss[%u]: ver=%u len=%u bssid=%02x:%02x:%02x:"
 		    "%02x:%02x:%02x rssi=%d phy_noise=%d snr=%d chanspec="
 		    "0x%04x ctl_ch=%u\n",
 		    i, le32toh(bss->version), blen,
@@ -797,7 +797,8 @@ bwfm_handle_sae_event(struct bwfm_softc *sc, const struct bwfm_event_msg *emsg,
 		freq = chan == 0 ? 0 : (chan <= 14 ?
 		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_2GHZ) :
 		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_5GHZ));
-		DPRINTF(sc, 0, "SAE: frame from %6D len %zu seq %u status "
+		device_printf(sc->sc_dev,
+		    "SAE: frame from %6D len %zu seq %u status "
 		    "%u\n", emsg->addr, ":", flen,
 		    flen >= sizeof(*wh) + 4 ? le16dec(frame + sizeof(*wh) + 2) :
 		    0, flen >= sizeof(*wh) + 6 ?
@@ -807,7 +808,8 @@ bwfm_handle_sae_event(struct bwfm_softc *sc, const struct bwfm_event_msg *emsg,
 		free(frame, M_DEVBUF);
 		break;
 	case BWFM_E_MGMT_FRAME_TXSTATUS:
-		DPRINTF(sc, 0, "SAE: mgmt_frame tx status %u\n", status);
+		device_printf(sc->sc_dev,
+		    "SAE: mgmt_frame tx status %u\n", status);
 		break;
 	}
 }
@@ -867,9 +869,11 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		 * that needs a firmware command.
 		 */
 		/* a weak link makes the firmware report every failed search */
-		DPRINTF(sc, status == BWFM_E_STATUS_SUCCESS ? 0 : 1,
-		    "ROAM status=%u reason=%u %6D\n", status,
-		    be32toh(emsg->reason), emsg->addr, ":");
+		if (status == BWFM_E_STATUS_SUCCESS ||
+		    (sc->sc_debug & BWFM_DEBUG_STATE) != 0)
+			device_printf(sc->sc_dev,
+			    "ROAM status=%u reason=%u %6D\n",
+			    status, be32toh(emsg->reason), emsg->addr, ":");
 		if (status == BWFM_E_STATUS_SUCCESS && BWFM_IC_UP(sc))
 			(void)taskqueue_enqueue(taskqueue_thread,
 			    &sc->sc_roam_task);
@@ -884,7 +888,8 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		 * Linux brcmf_notify_escan_complete clearing
 		 * BRCMF_SCAN_STATUS_BUSY).
 		 */
-		DPRINTF(sc, 1, "scan complete (status=%u)\n", status);
+		BWFM_DPRINTF(sc, BWFM_DEBUG_SCAN,
+		    "scan complete (status=%u)\n", status);
 		BWFM_BUSY_CLEAR(&sc->sc_scan_busy);
 		if (BWFM_IC_UP(sc)) {
 			(void)taskqueue_enqueue(taskqueue_thread,
@@ -894,7 +899,7 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 	}
 	if (evtype == BWFM_E_TYPE_LINK) {
 		eflags = be16toh(emsg->flags);
-		DPRINTF(sc, 0, "LINK %s status=%u\n",
+		device_printf(sc->sc_dev, "LINK %s status=%u\n",
 		    (eflags & BWFM_E_FLAG_LINK_UP) ? "up" : "down", status);
 		atomic_store_bool(&sc->sc_link_up, (eflags & BWFM_E_FLAG_LINK_UP) != 0);
 		BWFM_BUSY_CLEAR(&sc->sc_join_busy);	/* terminator: either success or fail */
@@ -913,7 +918,7 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		 * this as the linkup signal too: belt + braces with the
 		 * existing E_LINK handler above.
 		 */
-		DPRINTF(sc, 0, "SET_SSID status=%u%s\n", status,
+		device_printf(sc->sc_dev, "SET_SSID status=%u%s\n", status,
 		    status == BWFM_E_STATUS_SUCCESS ?
 		    " -> linkup" : " -> failure");
 		if (status == BWFM_E_STATUS_SUCCESS) {
@@ -941,7 +946,7 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		return;
 	}
 	if (evtype == BWFM_E_TYPE_AUTH || evtype == BWFM_E_TYPE_ASSOC) {
-		DPRINTF(sc, 1, "%s status=%u reason=%u\n",
+		BWFM_DPRINTF(sc, BWFM_DEBUG_STATE, "%s status=%u reason=%u\n",
 		    evtype == BWFM_E_TYPE_AUTH ? "AUTH" : "ASSOC",
 		    status, be32toh(emsg->reason));
 		/*
@@ -986,20 +991,23 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 	 */
 	if (evtype == BWFM_E_TYPE_DISASSOC || evtype == BWFM_E_DEAUTH ||
 	    evtype == BWFM_E_DEAUTH_IND || evtype == BWFM_E_DISASSOC_IND) {
-		DPRINTF(sc, 0, "DISASSOC (event %u) reason=%u\n", evtype,
+		device_printf(sc->sc_dev,
+		    "DISASSOC (event %u) reason=%u\n", evtype,
 		    be32toh(emsg->reason));
 		/* our own leave, sent before the join now under way */
 		if (evtype == BWFM_E_TYPE_DISASSOC && sc->sc_join_seen &&
 		    atomic_load_int(&sc->sc_leave_seq) ==
 		    sc->sc_join_leave_seq) {
-			DPRINTF(sc, 0, "  from before the current join; "
+			device_printf(sc->sc_dev,
+			    "  from before the current join; "
 			    "ignored\n");
 			return;
 		}
 		/* not joined and not joining: nothing to lose */
 		if (BWFM_IC_UP(sc) && !BWFM_LINK_UP(sc) &&
 		    !bwfm_sta_joining(ic)) {
-			DPRINTF(sc, 1, "  not joined; ignored\n");
+			BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
+			    "  not joined; ignored\n");
 			return;
 		}
 		BWFM_BUSY_CLEAR(&sc->sc_join_busy);	/* allow next join attempt */
@@ -1015,7 +1023,7 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		}
 		return;
 	}
-	DPRINTF(sc, 1, "evt type=%u status=%u datalen=%u\n",
+	BWFM_DPRINTF(sc, BWFM_DEBUG_EVENT, "evt type=%u status=%u datalen=%u\n",
 	    evtype, status, be32toh(emsg->datalen));
 }
 
@@ -1234,8 +1242,10 @@ bwfm_rx_frame_body(struct bwfm_softc *sc, struct mbuf *m, bool events_ok)
 			m_freem(m);
 			return;
 		}
-		DPRINTF(sc, ethertype == 0x888e ? 0 : 1,
-		    "DATA eth=0x%04x len=%zu\n", ethertype, len);
+		if (ethertype == 0x888e ||
+		    (sc->sc_debug & BWFM_DEBUG_RX) != 0)
+			device_printf(sc->sc_dev, "DATA eth=0x%04x len=%zu\n",
+			    ethertype, len);
 		bwfm_rx_data(sc, m);
 		return;
 	}
@@ -1314,7 +1324,7 @@ bwfm_install_pmk(struct bwfm_softc *sc)
 	explicit_bzero(&wp, sizeof(wp));
 	if (error_op == 0 || error_iovar == 0)
 		return (0);
-	DPRINTF(sc, 0,
+	device_printf(sc->sc_dev,
 	    "install_pmk: opcode 268 rc=%d, iovar wsec_pmk rc=%d "
 	    "(payload %u bytes)\n",
 	    error_op, error_iovar, (unsigned)sizeof(wp));
@@ -1383,7 +1393,7 @@ bwfm_join_wpa2_raw(struct bwfm_softc *sc, const uint8_t bssid[6],
 		v = htole32(1);
 		error = bwfm_iovar_set(sc, "sup_wpa", &v, sizeof(v));
 		if (error != 0) {
-			DPRINTF(sc, 0,
+			device_printf(sc->sc_dev,
 			    "sup_wpa=1 rejected at join (rc=%d): "
 			    "wsec_pmk install may fail with BCME_BADARG\n",
 			    error);
@@ -1395,7 +1405,7 @@ bwfm_join_wpa2_raw(struct bwfm_softc *sc, const uint8_t bssid[6],
 
 	error = bwfm_install_pmk(sc);
 	if (error != 0) {
-		DPRINTF(sc, 0,
+		device_printf(sc->sc_dev,
 		    "wsec_pmk failed (%d): continuing; firmware may "
 		    "fall back to open mode or fail at 4-way handshake\n",
 		    error);
@@ -1419,7 +1429,7 @@ bwfm_join_wpa2_raw(struct bwfm_softc *sc, const uint8_t bssid[6],
 		jp[1].rssi_gain = 0;
 		jp[1].band = 0;
 		rc = bwfm_iovar_set(sc, "join_pref", jp, sizeof(jp));
-		DPRINTF(sc, 0, "join WPA2: join_pref rc=%d\n", rc);
+		device_printf(sc->sc_dev, "join WPA2: join_pref rc=%d\n", rc);
 	}
 
 	/*
@@ -1475,8 +1485,7 @@ bwfm_join_wpa2_raw(struct bwfm_softc *sc, const uint8_t bssid[6],
 			    chanspec_list);
 		}
 
-		DPRINTF(sc, 0,
-		    "join WPA2: ssid=\"%.*s\" "
+		device_printf(sc->sc_dev, "join WPA2: ssid=\"%.*s\" "
 		    "bssid=%02x:%02x:%02x:%02x:%02x:%02x chanspec=0x%04x "
 		    "size=%zu (bsscfg:join)\n",
 		    (int)ssid_len, ssid,
@@ -1593,7 +1602,7 @@ bwfm_join_open(struct bwfm_softc *sc, struct ieee80211_node *ni)
 		jlen = BWFM_JOIN_PARAMS_FIXED_SIZE;
 	}
 
-	DPRINTF(sc, 0,
+	device_printf(sc->sc_dev,
 	    "join OPEN: ssid=\"%.*s\" bssid=%02x:%02x:%02x:%02x:%02x:%02x "
 	    "chanspec=0x%04x jlen=%zu\n",
 	    (int)slen, ni->ni_essid,
@@ -1602,7 +1611,7 @@ bwfm_join_open(struct bwfm_softc *sc, struct ieee80211_node *ni)
 	    chanspec, jlen);
 
 	error = bwfm_dcmd_set(sc, BWFM_C_SET_SSID, &join, jlen);
-	DPRINTF(sc, 0, "join OPEN: SET_SSID rc=%d\n", error);
+	device_printf(sc->sc_dev, "join OPEN: SET_SSID rc=%d\n", error);
 	if (error != 0)
 		BWFM_BUSY_CLEAR(&sc->sc_join_busy);
 	return (error);
@@ -1621,7 +1630,7 @@ bwfm_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	struct bwfm_vap *bv = BWFM_VAP(vap);
 	struct bwfm_softc *sc = vap->iv_ic->ic_softc;
 
-	DPRINTF(sc, 1, "newstate %d -> %d arg=%d\n",
+	BWFM_DPRINTF(sc, BWFM_DEBUG_STATE, "newstate %d -> %d arg=%d\n",
 	    vap->iv_state, nstate, arg);
 	/*
 	 * Give the bss node its association ID before net80211 runs RUN,
@@ -1723,7 +1732,7 @@ bwfm_link_ran(struct bwfm_softc *sc, struct ieee80211vap *vap)
 		 * calls set_key, so do it here on link-up.
 		 */
 		(void)bwfm_scb_authorize(sc, vap->iv_bss->ni_bssid);
-		DPRINTF(sc, 0, "link task: authorized 802.1x port "
+		device_printf(sc->sc_dev, "link task: authorized 802.1x port "
 		    "+ SCB data plane (fw supplicant)\n");
 	}
 	/* a fresh link starts with a clean slate */
@@ -1750,7 +1759,8 @@ bwfm_linkcheck_nudge(struct bwfm_softc *sc, const char *why)
 	(void)bwfm_dcmd_set(sc, BWFM_C_SET_PM, &v, sizeof(v));
 	pause("bwfmpm", hz / 5);
 	(void)bwfm_dcmd_set(sc, BWFM_C_SET_PM, &pm, sizeof(pm));
-	DPRINTF(sc, 0, "link check: %s; toggled PM from %u to wake the AP\n",
+	device_printf(sc->sc_dev,
+	    "link check: %s; toggled PM from %u to wake the AP\n",
 	    why, le32toh(pm));
 }
 
@@ -1803,7 +1813,8 @@ bwfm_linkcheck_task(void *arg, int pending __unused)
 		sc->sc_lh_rx_ts = time_uptime;
 	} else if (tx - sc->sc_lh_tx_base >= BWFM_LH_MIN_TX &&
 	    time_uptime - sc->sc_lh_rx_ts >= sc->sc_lh_secs) {
-		DPRINTF(sc, 0, "link check: %u unicast sent, none heard in "
+		device_printf(sc->sc_dev,
+		    "link check: %u unicast sent, none heard in "
 		    "%jd s; leaving the network\n", tx - sc->sc_lh_tx_base,
 		    (intmax_t)(time_uptime - sc->sc_lh_rx_ts));
 		atomic_store_int(&sc->sc_disassoc_reason,
@@ -1837,7 +1848,8 @@ bwfm_assoc_ies(struct bwfm_softc *sc)
 	    len + 2 + buf[len + 1] <= req_len; len += 2 + buf[len + 1])
 		if (buf[len] == 0xf4)	/* RSNXE */
 			rsnxe = true;
-	DPRINTF(sc, 1, "assoc request: %zu bytes of elements, %s RSNXE\n",
+	BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
+	    "assoc request: %zu bytes of elements, %s RSNXE\n",
 	    req_len, rsnxe ? "with" : "no");
 	ieee80211_fmac_assoc_ies(&sc->sc_ic, buf, req_len);
 	free(buf, M_TEMP);
@@ -1854,20 +1866,19 @@ bwfm_link_task(void *arg, int pending)
 
 
 	if (!BWFM_IC_UP(sc)) {
-		DPRINTF(sc, 0,
+		device_printf(sc->sc_dev,
 		    "link task: ic not attached; firmware link %s ignored\n",
 		    BWFM_LINK_UP(sc) ? "up" : "down");
 		return;
 	}
 	vap = TAILQ_FIRST(&sc->sc_ic.ic_vaps);
 	if (vap == NULL) {
-		DPRINTF(sc, 0, "link task: no vap\n");
+		device_printf(sc->sc_dev, "link task: no vap\n");
 		return;
 	}
 
 	if (!BWFM_LINK_UP(sc)) {
-		DPRINTF(sc, 0,
-		    "link task: firmware link down\n");
+		device_printf(sc->sc_dev, "link task: firmware link down\n");
 		(void)ieee80211_fmac_link_down(&sc->sc_ic, 0);
 		return;
 	}
@@ -1891,11 +1902,13 @@ bwfm_link_task(void *arg, int pending)
 	    !IEEE80211_ADDR_EQ(vap->iv_bss->ni_bssid, sc->sc_join_bssid);
 	bwfm_assoc_ies(sc);
 	if (stale)
-		DPRINTF(sc, 0, "link task: vap is on %6D but the firmware "
+		device_printf(sc->sc_dev,
+		    "link task: vap is on %6D but the firmware "
 		    "joined %6D; joining it from the cache\n",
 		    vap->iv_bss->ni_bssid, ":", sc->sc_join_bssid, ":");
 	else if (ieee80211_fmac_link_up(&sc->sc_ic, NULL) == 0) {
-		DPRINTF(sc, 0, "link task: framework walked vap to RUN\n");
+		device_printf(sc->sc_dev,
+		    "link task: framework walked vap to RUN\n");
 		bwfm_link_ran(sc, vap);
 		return;
 	}
@@ -1925,14 +1938,15 @@ bwfm_link_task(void *arg, int pending)
 			    (sc->sc_ic.ic_flags & IEEE80211_F_SCAN); i++)
 				pause("bwfmscx", hz / 20);
 			if (sc->sc_ic.ic_flags & IEEE80211_F_SCAN) {
-				DPRINTF(sc, 0, "link task: scan would not stop; "
+				device_printf(sc->sc_dev,
+				    "link task: scan would not stop; "
 				    "not joining from the cache\n");
 				return;
 			}
 		}
 		rc = bwfm_sta_join_from_cache(sc);
 
-		DPRINTF(sc, 0, "link task: vap state=%d, "
+		device_printf(sc->sc_dev, "link task: vap state=%d, "
 		    "sta_join_from_cache rc=%d\n", vap->iv_state, rc);
 		if (rc != 0) {
 			/* Nothing to join to in cache yet.  Kick a scan so
@@ -1948,28 +1962,32 @@ bwfm_link_task(void *arg, int pending)
 			pause("bwfmlnk", hz / 10);
 			/* the link or the radio went away while we slept */
 			if (!BWFM_LINK_UP(sc) || !BWFM_WLC_UP(sc)) {
-				DPRINTF(sc, 0, "link task: link lost during "
+				device_printf(sc->sc_dev,
+				    "link task: link lost during "
 				    "sta_join; not walking to RUN\n");
 				return;
 			}
 			if (ieee80211_fmac_link_up(&sc->sc_ic, NULL) == 0) {
-				DPRINTF(sc, 0, "link task: walked vap to RUN "
+				device_printf(sc->sc_dev,
+				    "link task: walked vap to RUN "
 				    "after sta_join (%d ms)\n", (i + 1) * 100);
 				bwfm_link_ran(sc, vap);
 				return;
 			}
 		}
-		DPRINTF(sc, 0, "link task: vap never reached AUTH/ASSOC "
+		device_printf(sc->sc_dev,
+		    "link task: vap never reached AUTH/ASSOC "
 		    "after sta_join (state=%d)\n", vap->iv_state);
 		return;
 	}
 	ni = vap->iv_bss;
 	/* The firmware reports one join by both LINK and SET_SSID. */
 	if (vap->iv_state == IEEE80211_S_RUN) {
-		DPRINTF(sc, 1, "link task: already in RUN\n");
+		BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
+		    "link task: already in RUN\n");
 		return;
 	}
-	DPRINTF(sc, 0,
+	device_printf(sc->sc_dev,
 	    "link task: vap state=%d ni_chan=%p; framework declined "
 	    "and no cache fallback applies\n",
 	    vap->iv_state, ni ? ni->ni_chan : NULL);
@@ -2009,7 +2027,7 @@ bwfm_set_key(struct bwfm_softc *sc, uint32_t key_index, uint32_t algo,
 	wk.flags = htole32(flags);
 	memcpy(wk.ea, ea, 6);
 
-	DPRINTF(sc, 0,
+	device_printf(sc->sc_dev,
 	    "wsec_key: idx=%u len=%u algo=%u flags=0x%x peer=%02x:%02x"
 	    ":%02x:%02x:%02x:%02x\n",
 	    key_index, key_len, algo, flags,
@@ -2017,7 +2035,7 @@ bwfm_set_key(struct bwfm_softc *sc, uint32_t key_index, uint32_t algo,
 
 	error = bwfm_iovar_set(sc, "wsec_key", &wk, sizeof(wk));
 	explicit_bzero(&wk, sizeof(wk));
-	DPRINTF(sc, 0, "wsec_key: rc=%d\n", error);
+	device_printf(sc->sc_dev, "wsec_key: rc=%d\n", error);
 	return (error);
 }
 
@@ -2038,7 +2056,7 @@ bwfm_scb_authorize(struct bwfm_softc *sc, const uint8_t ap_mac[6])
 	memcpy(buf, ap_mac, 6);
 	error = bwfm_dcmd_set(sc, BWFM_C_SET_SCB_AUTHORIZE,
 	    buf, sizeof(buf));
-	DPRINTF(sc, 0,
+	device_printf(sc->sc_dev,
 	    "scb_authorize: ap=%02x:%02x:%02x:%02x:%02x:%02x rc=%d\n",
 	    ap_mac[0], ap_mac[1], ap_mac[2], ap_mac[3], ap_mac[4],
 	    ap_mac[5], error);
@@ -2183,7 +2201,7 @@ bwfm_leave_bss(struct bwfm_softc *sc, const uint8_t bssid[6])
 		memcpy(sv.ea, bssid, sizeof(sv.ea));
 	atomic_add_int(&sc->sc_leave_seq, 1);
 	error = bwfm_dcmd_set(sc, BWFM_C_DISASSOC, &sv, sizeof(sv));
-	DPRINTF(sc, 0, "leave: WLC_DISASSOC rc=%d\n", error);
+	device_printf(sc->sc_dev, "leave: WLC_DISASSOC rc=%d\n", error);
 	BWFM_BUSY_CLEAR(&sc->sc_join_busy);
 }
 
@@ -2260,7 +2278,8 @@ bwfm_parent(struct ieee80211com *ic)
 		if (!BWFM_WLC_UP(sc))
 			return;
 		error = bwfm_dcmd_set(sc, BWFM_C_DOWN, &v, sizeof(v));
-		DPRINTF(sc, 0, "parent: last vap down; WLC_DOWN rc=%d\n",
+		device_printf(sc->sc_dev,
+		    "parent: last vap down; WLC_DOWN rc=%d\n",
 		    error);
 		if (error == 0) {
 			atomic_store_bool(&sc->sc_wlc_up, false);
@@ -2270,7 +2289,8 @@ bwfm_parent(struct ieee80211com *ic)
 	} else {
 		if (!BWFM_WLC_UP(sc)) {
 			error = bwfm_dcmd_set(sc, BWFM_C_UP, &v, sizeof(v));
-			DPRINTF(sc, 0, "parent: vap up; WLC_UP rc=%d\n",
+			device_printf(sc->sc_dev,
+			    "parent: vap up; WLC_UP rc=%d\n",
 			    error);
 			if (error == 0)
 				atomic_store_bool(&sc->sc_wlc_up, true);
@@ -2458,7 +2478,7 @@ bwfm_dispatch_scan(struct bwfm_softc *sc, const uint8_t *ssid,
 		 */
 		if (time_uptime - sc->sc_scan_busy_ts < 10)
 			return (EAGAIN);
-		DPRINTF(sc, 0, "scan: stale scan_busy, claiming\n");
+		device_printf(sc->sc_dev, "scan: stale scan_busy, claiming\n");
 	}
 	sc->sc_scan_busy_ts = time_uptime;
 
@@ -2557,7 +2577,8 @@ bwfm_update_promisc(struct ieee80211com *ic)
 	v = htole32((if_getflags(vap->iv_ifp) & IFF_PROMISC) ? 1 : 0);
 	error = bwfm_dcmd_set(sc, 10 /* BWFM_C_SET_PROMISC */,
 	    &v, sizeof(v));
-	DPRINTF(sc, 1, "SET_PROMISC=%u rc=%d\n", le32toh(v), error);
+	BWFM_DPRINTF(sc, BWFM_DEBUG_CTL,
+	    "SET_PROMISC=%u rc=%d\n", le32toh(v), error);
 }
 
 /* update the chip's multicast reception setting */
@@ -2570,7 +2591,7 @@ bwfm_update_mcast(struct ieee80211com *ic)
 
 	v = htole32(1);	/* always-on multicast pass-through */
 	error = bwfm_iovar_set(sc, "allmulti", &v, sizeof(v));
-	DPRINTF(sc, 1, "allmulti=1 rc=%d\n", error);
+	BWFM_DPRINTF(sc, BWFM_DEBUG_CTL, "allmulti=1 rc=%d\n", error);
 }
 
 /*
@@ -3035,7 +3056,7 @@ bwfm_fmop_scan_start(struct ieee80211com *ic,
 			return (error);
 		}
 		atomic_store_bool(&sc->sc_wlc_up, true);
-		DPRINTF(sc, 0, "scan_start: WLC_UP issued\n");
+		device_printf(sc->sc_dev, "scan_start: WLC_UP issued\n");
 	}
 
 	return (bwfm_dispatch_scan(sc, ssid, ssidlen, active));
@@ -3066,7 +3087,8 @@ bwfm_fmop_scan_cancel(struct ieee80211com *ic)
 	req.sp.channel_num = htole32(1);
 	req.chan = htole16(0xffff);
 	error = bwfm_dcmd_set(sc, BWFM_C_SCAN, &req, sizeof(req));
-	DPRINTF(sc, 1, "scan_cancel: WLC_SCAN abort rc=%d\n", error);
+	BWFM_DPRINTF(sc, BWFM_DEBUG_SCAN,
+	    "scan_cancel: WLC_SCAN abort rc=%d\n", error);
 }
 
 /*
@@ -3115,7 +3137,8 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 #define	HOSTEAP_RC(iovar_or_cmd, call)					\
 	do {								\
 		int _rc = (call);					\
-		DPRINTF(sc, 0, "host-EAPOL: " iovar_or_cmd " rc=%d\n",	\
+		device_printf(sc->sc_dev,				\
+		    "host-EAPOL: " iovar_or_cmd " rc=%d\n",	\
 		    _rc);						\
 	} while (0)
 
@@ -3129,7 +3152,7 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	 */
 	v = htole32(0);
 	(void)bwfm_dcmd_set(sc, BWFM_C_DOWN, &v, sizeof(v));
-	DPRINTF(sc, 0, "host-EAPOL: DOWN\n");
+	device_printf(sc->sc_dev, "host-EAPOL: DOWN\n");
 
 	/*
 	 * bs_flowring_purge is deliberately not called here: purging at
@@ -3321,7 +3344,7 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 			    "extsae_pwe", &pwe, sizeof(pwe)));
 		}
 
-		DPRINTF(sc, 1,
+		BWFM_DPRINTF(sc, BWFM_DEBUG_KEY,
 		    "wpaie source=%s len=%zu mfp=%u\n",
 		    rsn_ie == appie ? "iv_appie_wpa" : "default",
 		    rsn_ie_len, mfp);
@@ -3407,7 +3430,8 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 			v = BWFM_WPA_AUTH_WPA2_PSK;
 			break;
 		}
-		DPRINTF(sc, 0, "host-EAPOL: AKM 00-0f-ac-%u -> wpa_auth "
+		device_printf(sc->sc_dev,
+		    "host-EAPOL: AKM 00-0f-ac-%u -> wpa_auth "
 		    "0x%x (final)\n", akm_sel, v);
 		v = htole32(v);
 		HOSTEAP_RC("wpa_auth(final)",
@@ -3421,7 +3445,7 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	v = htole32(1);
 	(void)bwfm_dcmd_set(sc, BWFM_C_UP, &v, sizeof(v));
 	atomic_store_bool(&sc->sc_wlc_up, true);
-	DPRINTF(sc, 0, "host-EAPOL: UP\n");
+	device_printf(sc->sc_dev, "host-EAPOL: UP\n");
 
 	/*
 	 * Push the PMK / passphrase to fw via the 132-byte SAE-capable
@@ -3440,7 +3464,8 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 		(void)bwfm_pmk_copy(sc, wp.key);
 		rc = bwfm_dcmd_set(sc, BWFM_C_SET_WSEC_PMK, &wp, sizeof(wp));
 		explicit_bzero(&wp, sizeof(wp));
-		DPRINTF(sc, 0, "host-EAPOL: SET_WSEC_PMK(132) rc=%d\n", rc);
+		device_printf(sc->sc_dev,
+		    "host-EAPOL: SET_WSEC_PMK(132) rc=%d\n", rc);
 	}
 
 	/*
@@ -3464,11 +3489,12 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 		jp[1].rssi_gain = 0;
 		jp[1].band = 0;
 		rc = bwfm_iovar_set(sc, "join_pref", jp, sizeof(jp));
-		DPRINTF(sc, 0, "host-EAPOL: join_pref rc=%d\n", rc);
+		device_printf(sc->sc_dev, "host-EAPOL: join_pref rc=%d\n", rc);
 
 		v = htole32(BWFM_WLC_BAND_AUTO);
 		rc = bwfm_dcmd_set(sc, BWFM_C_SET_ASSOC_PREFER, &v, sizeof(v));
-		DPRINTF(sc, 0, "host-EAPOL: SET_ASSOC_PREFER rc=%d\n", rc);
+		device_printf(sc->sc_dev,
+		    "host-EAPOL: SET_ASSOC_PREFER rc=%d\n", rc);
 	}
 
 #undef HOSTEAP_RC
@@ -3543,8 +3569,7 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 
 	bwfm_note_join(sc, ni);
 
-	DPRINTF(sc, 0,
-	    "join WPA2/host-EAPOL: ssid=\"%.*s\" "
+	device_printf(sc->sc_dev, "join WPA2/host-EAPOL: ssid=\"%.*s\" "
 	    "bssid=%02x:%02x:%02x:%02x:%02x:%02x chan=%u chanspec=0x%04x "
 	    "join_params_size=%zu\n",
 	    (int)slen, ni->ni_essid,
@@ -3567,7 +3592,7 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	 * path the fw expects.
 	 */
 	error = bwfm_iovar_set(sc, "join", &ejp, join_params_size);
-	DPRINTF(sc, 0,
+	device_printf(sc->sc_dev,
 	    "host-EAPOL: bsscfg:join iovar rc=%d (size=%zu)\n",
 	    error, join_params_size);
 	if (error != 0)
@@ -3596,7 +3621,8 @@ bwfm_assoc_task(void *arg, int pending __unused)
 		return;
 	/* The last vap went down after this join was queued. */
 	if (vap->iv_ic->ic_nrunning == 0) {
-		DPRINTF(sc, 0, "assoc task: no vap running, join dropped\n");
+		device_printf(sc->sc_dev,
+		    "assoc task: no vap running, join dropped\n");
 		return;
 	}
 
@@ -3620,7 +3646,8 @@ bwfm_assoc_task(void *arg, int pending __unused)
 	if (vap->iv_state != IEEE80211_S_AUTH &&
 	    vap->iv_state != IEEE80211_S_ASSOC) {
 		IEEE80211_UNLOCK(vap->iv_ic);
-		DPRINTF(sc, 1, "assoc task: vap in %s, join dropped\n",
+		BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
+		    "assoc task: vap in %s, join dropped\n",
 		    ieee80211_state_name[vap->iv_state]);
 		return;
 	}
@@ -3640,7 +3667,8 @@ bwfm_assoc_task(void *arg, int pending __unused)
 		error = bwfm_join_open(sc, ni);
 	ieee80211_free_node(ni);
 	if (error != 0)
-		DPRINTF(sc, 0, "assoc task: join dispatch rc=%d\n", error);
+		device_printf(sc->sc_dev,
+		    "assoc task: join dispatch rc=%d\n", error);
 }
 
 /* framework asks us to associate to a network */
@@ -3668,7 +3696,8 @@ bwfm_fmop_assoc(struct ieee80211com *ic, const struct ieee80211_fmac_assoc *fa)
 	    MSEC_2_TICKS(BWFM_ASSOC_MIN_INTERVAL_MS)) {
 		delay = MSEC_2_TICKS(BWFM_ASSOC_MIN_INTERVAL_MS) -
 		    (now - sc->sc_last_assoc_ticks);
-		DPRINTF(sc, 1, "fmop_assoc: delayed %d ms\n",
+		BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
+		    "fmop_assoc: delayed %d ms\n",
 		    delay * 1000 / hz);
 	}
 
@@ -3715,20 +3744,24 @@ bwfm_post_assoc_task(void *arg, int pending __unused)
 	*(uint32_t *)buf = htole32(sizeof(buf));
 	len = sizeof(buf);
 	rc = bwfm_dcmd_get(sc, BWFM_C_GET_BSS_INFO, buf, &len);
-	DPRINTF(sc, 0, "post-assoc: GET_BSS_INFO rc=%d len=%zu\n", rc, len);
+	device_printf(sc->sc_dev,
+	    "post-assoc: GET_BSS_INFO rc=%d len=%zu\n", rc, len);
 
 	/* assoc_info: returns req_len + resp_len */
 	len = sizeof(buf);
 	rc = bwfm_iovar_get(sc, "assoc_info", buf, &len);
-	DPRINTF(sc, 0, "post-assoc: assoc_info rc=%d len=%zu\n", rc, len);
+	device_printf(sc->sc_dev,
+	    "post-assoc: assoc_info rc=%d len=%zu\n", rc, len);
 
 	/* assoc_req_ies / assoc_resp_ies: IE bytes */
 	len = sizeof(buf);
 	rc = bwfm_iovar_get(sc, "assoc_req_ies", buf, &len);
-	DPRINTF(sc, 1, "post-assoc: assoc_req_ies rc=%d len=%zu\n", rc, len);
+	BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
+	    "post-assoc: assoc_req_ies rc=%d len=%zu\n", rc, len);
 	len = sizeof(buf);
 	rc = bwfm_iovar_get(sc, "assoc_resp_ies", buf, &len);
-	DPRINTF(sc, 1, "post-assoc: assoc_resp_ies rc=%d len=%zu\n", rc, len);
+	BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
+	    "post-assoc: assoc_resp_ies rc=%d len=%zu\n", rc, len);
 
 	/*
 	 * wme_ac_sta: Linux brcmfmac reads this in brcmf_get_assoc_ies when
@@ -3746,7 +3779,8 @@ bwfm_post_assoc_task(void *arg, int pending __unused)
 	 */
 	len = sizeof(buf);
 	rc = bwfm_iovar_get(sc, "wme_ac_sta", buf, &len);
-	DPRINTF(sc, 0, "post-assoc: wme_ac_sta rc=%d len=%zu\n", rc, len);
+	device_printf(sc->sc_dev,
+	    "post-assoc: wme_ac_sta rc=%d len=%zu\n", rc, len);
 }
 
 /* deferred work that leaves the current network */
@@ -3785,7 +3819,7 @@ bwfm_disassoc_task(void *arg, int pending __unused)
 	atomic_add_int(&sc->sc_leave_seq, 1);
 	error = bwfm_dcmd_set(sc, BWFM_C_DISASSOC, &sv, sizeof(sv));
 	if (error != 0)
-		DPRINTF(sc, 0, "disassoc task: WLC_DISASSOC rc=%d "
+		device_printf(sc->sc_dev, "disassoc task: WLC_DISASSOC rc=%d "
 		    "(reason=%u)\n", error, le32toh(sv.val));
 	BWFM_BUSY_CLEAR(&sc->sc_join_busy);	/* explicit operator-requested disassoc */
 }
@@ -3819,7 +3853,8 @@ bwfm_fmop_disassoc(struct ieee80211com *ic, uint16_t reason)
 	now = time_uptime;
 	if (sc->sc_last_disassoc_ts != 0 &&
 	    now - sc->sc_last_disassoc_ts < BWFM_DISASSOC_MIN_INTERVAL_S) {
-		DPRINTF(sc, 1, "fmop_disassoc: throttled (%llds since last)\n",
+		BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
+		    "fmop_disassoc: throttled (%llds since last)\n",
 		    (long long)(now - sc->sc_last_disassoc_ts));
 		return (0);
 	}
@@ -3891,7 +3926,8 @@ bwfm_key_task(void *arg, int pending __unused)
 		if (ko->ko_wait_eapol && sc->sc_bus_ops != NULL &&
 		    sc->sc_bus_ops->bs_wait_eapol_drain != NULL &&
 		    sc->sc_bus_ops->bs_wait_eapol_drain(sc, 950) != 0)
-			DPRINTF(sc, 0, "key task: EAPOL still queued after "
+			device_printf(sc->sc_dev,
+			    "key task: EAPOL still queued after "
 			    "950 ms\n");
 
 		/*
@@ -3912,7 +3948,7 @@ bwfm_key_task(void *arg, int pending __unused)
 		rc = bwfm_set_key(sc, ko->ko_index, ko->ko_algo, ko->ko_flags,
 		    ko->ko_key, ko->ko_key_len, ko->ko_ea);
 		if (rc != 0)
-			DPRINTF(sc, 0, "key task: %s rc=%d\n",
+			device_printf(sc->sc_dev, "key task: %s rc=%d\n",
 			    ko->ko_algo == BWFM_CRYPTO_ALGO_OFF ?
 			    "del_key (failure ignored)" : "set_key", rc);
 
@@ -3943,7 +3979,7 @@ bwfm_key_enqueue(struct bwfm_softc *sc, uint32_t index, uint32_t algo,
 
 	ko = malloc(sizeof(*ko), M_BWFM, M_NOWAIT | M_ZERO);
 	if (ko == NULL) {
-		DPRINTF(sc, 0, "key enqueue: out of memory\n");
+		device_printf(sc->sc_dev, "key enqueue: out of memory\n");
 		return (ENOMEM);
 	}
 	ko->ko_index = index;
@@ -3990,7 +4026,8 @@ bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 
 	algo = bwfm_cipher_to_algo(k->wk_cipher->ic_cipher);
 	if (algo == BWFM_CRYPTO_ALGO_OFF) {
-		DPRINTF(sc, 0, "fmop_set_key: unsupported cipher %u\n",
+		device_printf(sc->sc_dev,
+		    "fmop_set_key: unsupported cipher %u\n",
 		    k->wk_cipher->ic_cipher);
 		return (EINVAL);
 	}
@@ -4443,7 +4480,7 @@ bwfm_fmop_stop_ap(struct ieee80211com *ic)
 	if (ic->ic_nrunning > 0 &&
 	    bwfm_dcmd_set_int(sc, BWFM_C_UP, 1) == 0)
 		atomic_store_bool(&sc->sc_wlc_up, true);
-	DPRINTF(sc, 0, "AP: stopped, SET_AP 0 rc=%d\n", error);
+	device_printf(sc->sc_dev, "AP: stopped, SET_AP 0 rc=%d\n", error);
 	return (error);
 }
 
@@ -4463,7 +4500,8 @@ bwfm_fmop_sta_deauth(struct ieee80211com *ic, const uint8_t mac[6],
 	memcpy(sv.ea, mac, sizeof(sv.ea));
 	error = bwfm_dcmd_set(sc, BWFM_C_SCB_DEAUTHENTICATE_FOR_REASON,
 	    &sv, sizeof(sv));
-	DPRINTF(sc, 0, "AP: deauth %6D reason %u rc=%d\n", mac, ":", reason,
+	device_printf(sc->sc_dev,
+	    "AP: deauth %6D reason %u rc=%d\n", mac, ":", reason,
 	    error);
 	return (error);
 }
@@ -4518,7 +4556,8 @@ bwfm_handle_ap_event(struct bwfm_softc *sc, const struct bwfm_event_msg *emsg,
 	switch (evtype) {
 	case BWFM_E_ASSOC_IND:
 	case BWFM_E_REASSOC_IND:
-		DPRINTF(sc, 0, "AP: %s %6D status=%u reason=%u ies=%zu\n",
+		device_printf(sc->sc_dev,
+		    "AP: %s %6D status=%u reason=%u ies=%zu\n",
 		    evtype == BWFM_E_ASSOC_IND ? "ASSOC_IND" : "REASSOC_IND",
 		    emsg->addr, ":", status, reason, datalen);
 		if (status == BWFM_E_STATUS_SUCCESS && reason == 0)
@@ -4529,7 +4568,8 @@ bwfm_handle_ap_event(struct bwfm_softc *sc, const struct bwfm_event_msg *emsg,
 	case BWFM_E_DISASSOC_IND:
 	case BWFM_E_DEAUTH:
 	case BWFM_E_TYPE_DISASSOC:
-		DPRINTF(sc, 0, "AP: station %6D left (event %u reason %u)\n",
+		device_printf(sc->sc_dev,
+		    "AP: station %6D left (event %u reason %u)\n",
 		    emsg->addr, ":", evtype, reason);
 		ieee80211_fmac_sta_leave(ic, emsg->addr, (uint16_t)reason);
 		if (sc->sc_bus_ops->bs_peer_gone != NULL)
@@ -4541,7 +4581,8 @@ bwfm_handle_ap_event(struct bwfm_softc *sc, const struct bwfm_event_msg *emsg,
 	case BWFM_E_TYPE_SET_SSID:
 	case BWFM_E_TYPE_LINK:
 	case BWFM_E_TYPE_JOIN:
-		DPRINTF(sc, 1, "AP: event %u %6D status=%u reason=%u "
+		BWFM_DPRINTF(sc, BWFM_DEBUG_AP,
+		    "AP: event %u %6D status=%u reason=%u "
 		    "flags=0x%x\n", evtype, emsg->addr, ":", status, reason,
 		    be16toh(emsg->flags));
 		return (true);
@@ -4581,7 +4622,8 @@ bwfm_fmop_mgmt_tx(struct ieee80211com *ic, const uint8_t *frame, size_t len,
 	mf->packet_id = htole32(atomic_fetchadd_32(&sc->sc_mgmt_pktid, 1));
 	memcpy(mf->data, frame + sizeof(*wh), blen);
 	error = bwfm_iovar_set(sc, "mgmt_frame", mf, mlen);
-	DPRINTF(sc, 0, "SAE: mgmt_frame to %6D seq %u len %zu chan %u "
+	device_printf(sc->sc_dev,
+	    "SAE: mgmt_frame to %6D seq %u len %zu chan %u "
 	    "rc=%d\n", wh->i_addr1, ":",
 	    blen >= 4 ? le16dec(frame + sizeof(*wh) + 2) : 0, blen, chan,
 	    error);
@@ -4632,7 +4674,7 @@ bwfm_fmop_set_pmksa(struct ieee80211com *ic,
 		    sizeof(pl.pmk[i].pmkid));
 	}
 	error = bwfm_iovar_set(sc, "pmkid_info", &pl, sizeof(pl));
-	DPRINTF(sc, 0, "pmkid_info: %d entr%s rc=%d\n", n,
+	device_printf(sc->sc_dev, "pmkid_info: %d entr%s rc=%d\n", n,
 	    n == 1 ? "y" : "ies", error);
 	return (error);
 }
@@ -4675,7 +4717,8 @@ bwfm_apply_roam(struct bwfm_softc *sc)
 	error = bwfm_dcmd_set(sc, BWFM_C_SET_ROAM_TRIGGER, v, sizeof(v));
 	v[0] = htole32((uint32_t)sc->sc_roam_delta);
 	error2 = bwfm_dcmd_set(sc, BWFM_C_SET_ROAM_DELTA, v, sizeof(v));
-	DPRINTF(sc, 0, "roam trigger %d dBm (rc=%d) delta %d dB (rc=%d)\n",
+	device_printf(sc->sc_dev,
+	    "roam trigger %d dBm (rc=%d) delta %d dB (rc=%d)\n",
 	    sc->sc_roam_trigger, error, sc->sc_roam_delta, error2);
 	return (error != 0 ? error : error2);
 }
@@ -4955,7 +4998,7 @@ bwfm_sta_join_from_cache(struct bwfm_softc *sc)
 	lookup.ssid_len = sc->sc_join_ssid_len;
 	ieee80211_scan_iterate(vap, bwfm_mlme_iter, &lookup);
 	if (!lookup.found) {
-		DPRINTF(sc, 0,
+		device_printf(sc->sc_dev,
 		    "sta_join: BSS %02x:%02x:%02x:%02x:%02x:%02x not in "
 		    "scan cache: run a scan first\n",
 		    sc->sc_join_bssid[0], sc->sc_join_bssid[1],
@@ -4966,10 +5009,10 @@ bwfm_sta_join_from_cache(struct bwfm_softc *sc)
 	rv = ieee80211_sta_join(vap, lookup.se.se_chan, &lookup.se);
 	ieee80211_ies_cleanup(&lookup.se.se_ies);
 	if (rv == 0) {
-		DPRINTF(sc, 0, "sta_join refused the entry\n");
+		device_printf(sc->sc_dev, "sta_join refused the entry\n");
 		return (EIO);
 	}
-	DPRINTF(sc, 0, "sta_join queued (ic_curchan now set)\n");
+	device_printf(sc->sc_dev, "sta_join queued (ic_curchan now set)\n");
 	return (0);
 }
 
@@ -5016,13 +5059,13 @@ bwfm_upload_clm_blob(struct bwfm_softc *sc, const char *fwname)
 		return (ENAMETOOLONG);
 	fw = firmware_get(blobname);
 	if (fw == NULL) {
-		DPRINTF(sc, 0,
+		device_printf(sc->sc_dev,
 		    "clmload: no %s firmware registered; chip's TX limited "
 		    "to default regulatory set (no AUTH on most channels)\n",
 		    blobname);
 		return (ENOENT);
 	}
-	DPRINTF(sc, 0, "clmload: uploading %s (%zu bytes)\n",
+	device_printf(sc->sc_dev, "clmload: uploading %s (%zu bytes)\n",
 	    blobname, fw->datasize);
 
 	hdrsz = sizeof(*hdr);
@@ -5049,7 +5092,7 @@ bwfm_upload_clm_blob(struct bwfm_softc *sc, const char *fwname)
 
 		error = bwfm_iovar_set(sc, "clmload", hdr, hdrsz + chunk);
 		if (error != 0) {
-			DPRINTF(sc, 0,
+			device_printf(sc->sc_dev,
 			    "clmload: chunk@%zu (%zu bytes) failed rc=%d\n",
 			    off, chunk, error);
 			break;
@@ -5061,7 +5104,7 @@ bwfm_upload_clm_blob(struct bwfm_softc *sc, const char *fwname)
 	free(hdr, M_BWFM);
 	firmware_put(fw, 0);
 	if (error == 0)
-		DPRINTF(sc, 0, "clmload: %zu bytes uploaded OK\n",
+		device_printf(sc->sc_dev, "clmload: %zu bytes uploaded OK\n",
 		    fw->datasize);
 	return (error);
 }
@@ -5089,7 +5132,7 @@ bwfm_regulatory_init(struct bwfm_softc *sc)
 	 * through bwfm_fmop_set_country.
 	 */
 	error = bwfm_iovar_set(sc, "country", country, sizeof(country));
-	DPRINTF(sc, 0, "country=US iovar rc=%d\n", error);
+	device_printf(sc->sc_dev, "country=US iovar rc=%d\n", error);
 }
 
 /* program the firmware's default settings after startup */
@@ -5102,7 +5145,7 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 
 	v = htole32(1);
 	error = bwfm_dcmd_set(sc, BWFM_C_UP, &v, sizeof(v));
-	DPRINTF(sc, 0, "BWFM_C_UP rc=%d\n", error);
+	device_printf(sc->sc_dev, "BWFM_C_UP rc=%d\n", error);
 
 	memset(mask, 0, sizeof(mask));
 #define	SETBIT(m, b)	((m)[(b) / 8] |= 1u << ((b) % 8))
@@ -5123,7 +5166,7 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	SETBIT(mask, BWFM_E_ROAM);
 #undef SETBIT
 	error = bwfm_iovar_set(sc, "event_msgs", mask, sizeof(mask));
-	DPRINTF(sc, 0, "event_msgs iovar rc=%d\n", error);
+	device_printf(sc->sc_dev, "event_msgs iovar rc=%d\n", error);
 
 	/*
 	 * External SAE's events are numbered past 127, beyond what
@@ -5144,7 +5187,8 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 		em.mask[BWFM_E_MGMT_FRAME_TXSTATUS / 8] |=
 		    1u << (BWFM_E_MGMT_FRAME_TXSTATUS % 8);
 		error = bwfm_iovar_set(sc, "event_msgs_ext", &em, sizeof(em));
-		DPRINTF(sc, 0, "event_msgs_ext (external SAE) rc=%d\n", error);
+		device_printf(sc->sc_dev,
+		    "event_msgs_ext (external SAE) rc=%d\n", error);
 	}
 
 	/*
@@ -5161,7 +5205,8 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	if (error == 0) {
 		sc->sc_sup_wpa_ok = true;
 		sc->sc_sup_wpa_current = 0;
-		DPRINTF(sc, 0, "sup_wpa=0 iovar ok (host-side EAPOL)\n");
+		device_printf(sc->sc_dev,
+		    "sup_wpa=0 iovar ok (host-side EAPOL)\n");
 	} else {
 		size_t glen = sizeof(v);
 		int gerror;
@@ -5171,14 +5216,14 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 		if (gerror == 0) {
 			sc->sc_sup_wpa_ok = true;
 			sc->sc_sup_wpa_current = le32toh(v);
-			DPRINTF(sc, 0,
+			device_printf(sc->sc_dev,
 			    "sup_wpa: set=0 rc=%d rejected, get=%u; "
 			    "keeping fw default and toggling at join\n",
 			    error, sc->sc_sup_wpa_current);
 		} else {
 			sc->sc_sup_wpa_ok = false;
 			sc->sc_sup_wpa_current = 0;
-			DPRINTF(sc, 0,
+			device_printf(sc->sc_dev,
 			    "sup_wpa iovar unavailable (set rc=%d get "
 			    "rc=%d): host-side EAPOL only, wsec_pmk "
 			    "installs may fail on fw that requires "
@@ -5203,7 +5248,7 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	 */
 	v = htole32(0);
 	error = bwfm_iovar_set(sc, "mpc", &v, sizeof(v));
-	DPRINTF(sc, 0, "harden mpc=0 rc=%d\n", error);
+	device_printf(sc->sc_dev, "harden mpc=0 rc=%d\n", error);
 	/*
 	 * mfp=0 (MFP_NONE).  Chip-default on BCM43455 fw 7.45.98 is
 	 * mfp=1 (MFP_CAPABLE), which makes the chip advertise PMF in
@@ -5217,7 +5262,7 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	 */
 	v = htole32(0);
 	error = bwfm_iovar_set(sc, "mfp", &v, sizeof(v));
-	DPRINTF(sc, 0, "harden mfp=0 rc=%d\n", error);
+	device_printf(sc->sc_dev, "harden mfp=0 rc=%d\n", error);
 
 	/*
 	 * Power management.  Chip default may be PM_MAX (1) = aggressive
@@ -5235,7 +5280,7 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	 */
 	v = htole32(0);	/* PM_OFF */
 	error = bwfm_dcmd_set(sc, BWFM_C_SET_PM, &v, sizeof(v));
-	DPRINTF(sc, 0, "BWFM_C_SET_PM=PM_OFF rc=%d\n", error);
+	device_printf(sc->sc_dev, "BWFM_C_SET_PM=PM_OFF rc=%d\n", error);
 
 	/*
 	 * Beacon timeout = 4 (Linux BRCMF_DEFAULT_BCN_TIMEOUT_ROAM_OFF).
@@ -5245,7 +5290,7 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	 */
 	v = htole32(4);
 	error = bwfm_iovar_set(sc, "bcn_timeout", &v, sizeof(v));
-	DPRINTF(sc, 0, "bcn_timeout=4 rc=%d\n", error);
+	device_printf(sc->sc_dev, "bcn_timeout=4 rc=%d\n", error);
 
 	if (sc->sc_roam_trigger == 0) {
 		sc->sc_roam_trigger = BWFM_ROAM_TRIGGER_LEVEL;
@@ -5259,7 +5304,7 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	 */
 	v = htole32(1);
 	error = bwfm_dcmd_set(sc, BWFM_C_SET_FAKEFRAG, &v, sizeof(v));
-	DPRINTF(sc, 0, "BWFM_C_SET_FAKEFRAG=1 rc=%d\n", error);
+	device_printf(sc->sc_dev, "BWFM_C_SET_FAKEFRAG=1 rc=%d\n", error);
 
 	/*
 	 * Scan dwell and txbf are left at the chip defaults: setting
