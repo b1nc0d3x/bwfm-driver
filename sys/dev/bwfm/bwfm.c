@@ -4005,6 +4005,18 @@ bwfm_key_enqueue(struct bwfm_softc *sc, uint32_t index, uint32_t algo,
 	return (0);
 }
 
+/* A group key's slot is its place in iv_nw_keys; -1 means pairwise */
+static int
+bwfm_group_slot(struct ieee80211com *ic, const struct ieee80211_key *k)
+{
+	struct ieee80211vap *vap = TAILQ_FIRST(&ic->ic_vaps);
+
+	if (vap == NULL || k < &vap->iv_nw_keys[0] ||
+	    k >= &vap->iv_nw_keys[nitems(vap->iv_nw_keys)])
+		return (-1);
+	return ((int)(k - &vap->iv_nw_keys[0]));
+}
+
 /* install an encryption key on the chip */
 static int
 bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
@@ -4013,6 +4025,7 @@ bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 	struct ieee80211vap *vap;
 	uint32_t algo, flags = 0;
 	const uint8_t *ea, *authorize;
+	int slot;
 	static const uint8_t bcast[6] = {
 	    0xff, 0xff, 0xff, 0xff, 0xff, 0xff
 	};
@@ -4040,8 +4053,8 @@ bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 	 */
 	vap = TAILQ_FIRST(&ic->ic_vaps);
 
-	if (k->wk_keyix == IEEE80211_KEYIX_NONE ||
-	    (k->wk_flags & IEEE80211_KEY_GROUP) == 0) {
+	slot = bwfm_group_slot(ic, k);
+	if (slot < 0) {
 		/*
 		 * Pairwise key: the peer's address and no flags.  Drain
 		 * EAPOL first, and afterwards authorize the peer's data path
@@ -4093,12 +4106,12 @@ bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 			memcpy(tk + 16, k->wk_rxmic, 8);
 			memcpy(tk + 24, k->wk_txmic, 8);
 		}
-		rc = bwfm_key_enqueue(sc, k->wk_keyix, algo, flags, tk,
+		rc = bwfm_key_enqueue(sc, slot, algo, flags, tk,
 		    sizeof(tk), group_ea, false, NULL);
 		explicit_bzero(tk, sizeof(tk));
 		return (rc);
 	}
-	return (bwfm_key_enqueue(sc, k->wk_keyix, algo, flags,
+	return (bwfm_key_enqueue(sc, slot, algo, flags,
 	    k->wk_key, k->wk_keylen, group_ea, false, NULL));
 }
 
@@ -4108,20 +4121,18 @@ bwfm_fmop_del_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 {
 	struct bwfm_softc *sc = ic->ic_softc;
 	static const uint8_t group_ea[6] = { 0 };
-	uint32_t idx = (k->wk_keyix == IEEE80211_KEYIX_NONE) ?
-	    0 : k->wk_keyix;
+	int slot = bwfm_group_slot(ic, k);
 
 	/*
 	 * Clear the key with the address and flags it was installed with.
 	 * A failure is logged by the key task but not propagated: a key
 	 * the chip no longer has is not worth dropping the link over.
 	 */
-	if (k->wk_keyix == IEEE80211_KEYIX_NONE ||
-	    (k->wk_flags & IEEE80211_KEY_GROUP) == 0)
+	if (slot < 0)
 		(void)bwfm_key_enqueue(sc, 0, BWFM_CRYPTO_ALGO_OFF, 0, NULL,
 		    0, k->wk_macaddr, false, NULL);
 	else
-		(void)bwfm_key_enqueue(sc, idx, BWFM_CRYPTO_ALGO_OFF,
+		(void)bwfm_key_enqueue(sc, slot, BWFM_CRYPTO_ALGO_OFF,
 		    BWFM_WSEC_PRIMARY_KEY, NULL, 0, group_ea, false, NULL);
 	return (0);
 }
