@@ -1,0 +1,192 @@
+diff --git a/sys/dev/sdio/sdio_if.m b/sys/dev/sdio/sdio_if.m
+index 5b02c663474e..06e66b1b5112 100644
+--- a/sys/dev/sdio/sdio_if.m
++++ b/sys/dev/sdio/sdio_if.m
+@@ -106,4 +106,12 @@ METHOD int unregister_irq {
+ 	uint8_t fn;
+ };
+ 
++#
++# Reset the card and initialise it again.  Every function comes back
++# disabled with its default block size; interrupt handlers stay registered.
++#
++METHOD int reset {
++	device_t dev;
++};
++
+ # end
+diff --git a/sys/dev/sdio/sdiob.c b/sys/dev/sdio/sdiob.c
+index b4afc8442ca5..6ceefa6683a0 100644
+--- a/sys/dev/sdio/sdiob.c
++++ b/sys/dev/sdio/sdiob.c
+@@ -150,6 +150,7 @@ static SYSCTL_NODE(_hw, OID_AUTO, sdiob, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+ static int sdiob_fast_bus = 1;
+ SYSCTL_INT(_hw_sdiob, OID_AUTO, fast_bus, CTLFLAG_RWTUN, &sdiob_fast_bus, 0,
+     "Raise the bus from 1 data line at 400 kHz when a card is set up");
++static int sdiob_reset(device_t);
+ 
+ static void
+ sdiob_softc_free(struct sdiob_softc *sc)
+@@ -1256,6 +1257,7 @@ static device_method_t sdiob_methods[] = {
+ 	DEVMETHOD(sdio_set_block_size,	sdiob_set_block_size),
+ 	DEVMETHOD(sdio_register_irq,	sdiob_register_irq),
+ 	DEVMETHOD(sdio_unregister_irq,	sdiob_unregister_irq),
++	DEVMETHOD(sdio_reset,		sdiob_reset),
+ 
+ 	DEVMETHOD_END
+ };
+@@ -1710,6 +1712,154 @@ sdiob_bus_setup(struct sdiob_softc *sc, union ccb *ccb)
+ 	return (error);
+ }
+ 
++/* One command with no data; the periph is locked. */
++static int
++sdiob_mmc_cmd(struct sdiob_softc *sc, uint32_t opcode, uint32_t arg,
++    uint32_t flags, uint32_t *resp)
++{
++	int error;
++
++	memset(sc->ccb, 0, sizeof(*sc->ccb));
++	xpt_setup_ccb(&sc->ccb->ccb_h, sc->periph->path, CAM_PRIORITY_NORMAL);
++	cam_fill_mmcio(&sc->ccb->mmcio,
++		/*retries*/ 0,
++		/*cbfcnp*/ NULL,
++		/*flags*/ CAM_DIR_NONE,
++		/*mmc_opcode*/ opcode,
++		/*mmc_arg*/ arg,
++		/*mmc_flags*/ flags,
++		/*mmc_data*/ 0,
++		/*timeout*/ sc->cardinfo.f[0].timeout);
++	error = cam_periph_runccb(sc->ccb, sdioerror, CAM_FLAG_NONE, 0, NULL);
++	if (error == 0 && resp != NULL)
++		*resp = sc->ccb->mmcio.cmd.resp[0];
++	return (error);
++}
++
++/* Put the host back in identification mode: 1 data line at 400 kHz. */
++static int
++sdiob_bus_ident(struct sdiob_softc *sc, union ccb *ccb)
++{
++	struct ccb_trans_settings_mmc *cts;
++	int error;
++
++	xpt_setup_ccb(&ccb->ccb_h, sc->periph->path, CAM_PRIORITY_NORMAL);
++	cts = &ccb->cts.proto_specific.mmc;
++	cts->ios.bus_width = bus_width_1;
++	cts->ios_valid = MMC_BW;
++	error = sdiob_set_host_ios(ccb);
++	if (error == 0) {
++		cts->ios.timing = bus_timing_normal;
++		cts->ios_valid = MMC_BT;
++		error = sdiob_set_host_ios(ccb);
++	}
++	if (error == 0) {
++		cts->ios.clock = 400000;
++		cts->ios_valid = MMC_CLK;
++		error = sdiob_set_host_ios(ccb);
++	}
++	return (error);
++}
++
++/* The steps of a card reset; the caller holds the I/O locks. */
++static int
++sdiob_reset_locked(struct sdiob_softc *sc, union ccb *ccb)
++{
++	struct mmc_params *mmcp;
++	uint32_t resp;
++	int error, i;
++	uint16_t rca;
++	uint8_t fn, ien, v;
++
++	mmcp = &sc->periph->path->device->mmc_ident_data;
++
++	/*
++	 * The card may reset before it answers, so an error says little.
++	 * A second write is harmless: a card that has reset ignores it.
++	 */
++	v = CCCR_CTL_RES;
++	if (sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_CTL, true, &v) != 0)
++		(void)sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_CTL, true, &v);
++	error = sdiob_bus_ident(sc, ccb);
++	if (error != 0)
++		return (error);
++	cam_periph_sleep(sc->periph, sc, PRIBIO, "sdiorst", hz / 100 + 1);
++
++	error = sdiob_mmc_cmd(sc, IO_SEND_OP_COND, 0,
++	    MMC_RSP_R4 | MMC_CMD_BCR, &resp);
++	if (error != 0)
++		return (error);
++	for (i = 0; i < 100; i++) {
++		error = sdiob_mmc_cmd(sc, IO_SEND_OP_COND, mmcp->io_ocr,
++		    MMC_RSP_R4 | MMC_CMD_BCR, &resp);
++		if (error != 0)
++			return (error);
++		if ((resp & MMC_OCR_CARD_BUSY) != 0)
++			break;
++		cam_periph_sleep(sc->periph, sc, PRIBIO, "sdiorst",
++		    hz / 100 + 1);
++	}
++	if ((resp & MMC_OCR_CARD_BUSY) == 0)
++		return (ETIMEDOUT);
++
++	error = sdiob_mmc_cmd(sc, SD_SEND_RELATIVE_ADDR, 0,
++	    MMC_RSP_R6 | MMC_CMD_BCR, &resp);
++	if (error != 0)
++		return (error);
++	rca = resp >> 16;
++	error = sdiob_mmc_cmd(sc, MMC_SELECT_CARD, (uint32_t)rca << 16,
++	    MMC_RSP_R1B | MMC_CMD_AC, NULL);
++	if (error != 0)
++		return (error);
++	mmcp->card_rca = rca;
++
++	/* The block sizes are back at the card's defaults. */
++	for (fn = 1; fn < sc->cardinfo.num_funcs; fn++) {
++		if (sdiob_read_blksize_sc(sc, fn,
++		    &sc->cardinfo.f[fn].cur_blksize) != 0)
++			sc->cardinfo.f[fn].cur_blksize = 0;
++	}
++	error = sdiob_bus_setup(sc, ccb);
++	if (error != 0)
++		return (error);
++	/* Leave out a function whose handler is being added or removed. */
++	mtx_lock(&sc->irq_mtx);
++	ien = sc->irq_enabled & ~sc->irq_configuring;
++	mtx_unlock(&sc->irq_mtx);
++	if (ien != 0)
++		error = sdiob_update_ien_sc(sc, ien | 1u, 0);
++	return (error);
++}
++
++/*
++ * Reset the card and bring it back.  Writing RES in the CCCR returns every
++ * function to its power-on state, and the card then answers nothing but
++ * CMD5 until it has been initialised again (SDIO specification 3.00,
++ * sections 3.1.2 and 3.4).  The functions come back disabled, so their
++ * drivers have to enable them again; registered interrupt handlers stay.
++ * After a failure the card is in an unknown state and the reset can be
++ * tried again.
++ */
++static int
++sdiob_reset(device_t dev)
++{
++	struct sdiob_softc *sc;
++	union ccb *ccb;
++	int error;
++
++	sc = device_get_softc(dev);
++	ccb = xpt_alloc_ccb();
++	error = sdiob_io_enter(sc);
++	if (error == 0) {
++		error = sdiob_reset_locked(sc, ccb);
++		if (error != 0)
++			device_printf(dev, "card reset failed: %d\n", error);
++	}
++	sdiob_io_exit(sc);
++	xpt_free_ccb(ccb);
++	return (error);
++}
++
+ static void
+ sdiobdiscover(void *context, int pending __unused)
+ {

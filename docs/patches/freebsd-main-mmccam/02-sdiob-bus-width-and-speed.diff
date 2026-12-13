@@ -1,0 +1,171 @@
+diff --git a/sys/dev/sdio/sdiob.c b/sys/dev/sdio/sdiob.c
+index df7a8c19f2ee..b4afc8442ca5 100644
+--- a/sys/dev/sdio/sdiob.c
++++ b/sys/dev/sdio/sdiob.c
+@@ -75,6 +75,7 @@
+ #include <sys/module.h>
+ #include <sys/mutex.h>
+ #include <sys/sbuf.h>
++#include <sys/sysctl.h>
+ #include <sys/taskqueue.h>
+ 
+ #include <cam/cam.h>
+@@ -86,6 +87,7 @@
+ #include <cam/cam_xpt_internal.h> /* for cam_path */
+ #include <cam/cam_debug.h>
+ 
++#include <dev/mmc/bridge.h>
+ #include <dev/mmc/mmcreg.h>
+ 
+ #include <dev/sdio/sdiob.h>
+@@ -143,6 +145,12 @@ struct sdiob_softc {
+ 
+ static void sdiobasync(void *, uint32_t, struct cam_path *, void *);
+ 
++static SYSCTL_NODE(_hw, OID_AUTO, sdiob, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
++    "SDIO CAM-Newbus bridge");
++static int sdiob_fast_bus = 1;
++SYSCTL_INT(_hw_sdiob, OID_AUTO, fast_bus, CTLFLAG_RWTUN, &sdiob_fast_bus, 0,
++    "Raise the bus from 1 data line at 400 kHz when a card is set up");
++
+ static void
+ sdiob_softc_free(struct sdiob_softc *sc)
+ {
+@@ -1590,12 +1598,124 @@ sdio_newbus_sim_add(struct sdiob_softc *sc)
+ 	return (0);
+ }
+ 
++#define	SDIOB_HOST_IOS_TIMEOUT	10000	/* ms; a clock change can sleep */
++
++/* Send one host settings change and wait for it; the periph is locked. */
++static int
++sdiob_set_host_ios(union ccb *ccb)
++{
++
++	ccb->ccb_h.func_code = XPT_MMC_SET_TRAN_SETTINGS;
++	ccb->ccb_h.flags = CAM_DIR_NONE;
++	ccb->ccb_h.retry_count = 0;
++	ccb->ccb_h.timeout = SDIOB_HOST_IOS_TIMEOUT;
++	cam_periph_runccb(ccb, NULL, CAM_FLAG_NONE, 0, NULL);
++	return (cam_ccb_status(ccb) == CAM_REQ_CMP ? 0 : EIO);
++}
++
++/*
++ * The probe leaves the bus in identification mode: 1 data line at 400 kHz.
++ * Move the card and the host to 4 data lines and to the fastest of default
++ * speed (25 MHz) and high speed (50 MHz) that both support.  When the host
++ * refuses a step the card is put back, so the two always agree.
++ */
++static int
++sdiob_bus_setup(struct sdiob_softc *sc, union ccb *ccb)
++{
++	struct ccb_trans_settings_mmc *cts;
++	uint32_t host_caps;
++	int clock, error, host_f_max, width;
++	uint8_t cap, old, v;
++	bool hs;
++
++	cam_periph_assert(sc->periph, MA_OWNED);
++	if (sdiob_fast_bus == 0)
++		return (0);
++	xpt_setup_ccb(&ccb->ccb_h, sc->periph->path, CAM_PRIORITY_NORMAL);
++	cts = &ccb->cts.proto_specific.mmc;
++	ccb->ccb_h.func_code = XPT_GET_TRAN_SETTINGS;
++	ccb->ccb_h.flags = CAM_DIR_NONE;
++	ccb->ccb_h.retry_count = 0;
++	ccb->ccb_h.timeout = 100;
++	ccb->ccb_h.cbfcnp = NULL;
++	xpt_action(ccb);
++	if (cam_ccb_status(ccb) != CAM_REQ_CMP)
++		return (EIO);
++	host_f_max = cts->host_f_max;
++	host_caps = cts->host_caps;
++
++	error = sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_CARDCAP, false, &cap);
++	if (error != 0)
++		return (error);
++	/* A low speed card stays at 400 kHz; 4 lines are optional for it. */
++	if ((cap & CCCR_CC_LSC) != 0)
++		return (0);
++
++	width = 1;
++	if ((host_caps & MMC_CAP_4_BIT_DATA) != 0 &&
++	    sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_BUS_WIDTH, false, &old) == 0) {
++		v = (old & ~(CCCR_BUS_WIDTH_4 | CCCR_BUS_WIDTH_1)) |
++		    CCCR_BUS_WIDTH_4;
++		if (sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_BUS_WIDTH, true,
++		    &v) == 0) {
++			cts->ios.bus_width = bus_width_4;
++			cts->ios_valid = MMC_BW;
++			error = sdiob_set_host_ios(ccb);
++			if (error != 0) {
++				(void)sdiob_rw_direct_sc(sc, 0,
++				    SD_IO_CCCR_BUS_WIDTH, true, &old);
++				return (error);
++			}
++			width = 4;
++		}
++	}
++
++	/*
++	 * High speed needs EHS set and read back with SHS.  The register
++	 * exists from CCCR revision 1.20 on.
++	 */
++	hs = false;
++	clock = 25000000;
++	if ((host_caps & MMC_CAP_HSPEED) != 0 && host_f_max > clock &&
++	    sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_START, false, &v) == 0 &&
++	    (v & 0x0f) >= 2 &&
++	    sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_SPEED, false, &old) == 0 &&
++	    (old & CCCR_SPEED_SHS) != 0) {
++		v = old | CCCR_SPEED_EHS;
++		if (sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_SPEED, true,
++		    &v) == 0 &&
++		    sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_SPEED, false,
++		    &v) == 0 &&
++		    (v & (CCCR_SPEED_SHS | CCCR_SPEED_EHS)) ==
++		    (CCCR_SPEED_SHS | CCCR_SPEED_EHS)) {
++			cts->ios.timing = bus_timing_hs;
++			cts->ios_valid = MMC_BT;
++			if (sdiob_set_host_ios(ccb) == 0) {
++				hs = true;
++				clock = 50000000;
++			}
++		}
++		if (!hs)
++			(void)sdiob_rw_direct_sc(sc, 0, SD_IO_CCCR_SPEED,
++			    true, &old);
++	}
++	if (host_f_max > 0 && clock > host_f_max)
++		clock = host_f_max;
++	cts->ios.clock = clock;
++	cts->ios_valid = MMC_CLK;
++	error = sdiob_set_host_ios(ccb);
++	if (error == 0 && bootverbose)
++		xpt_print(sc->periph->path, "SDIO bus: %d-bit, %s, %d kHz\n",
++		    width, hs ? "high speed" : "default speed", clock / 1000);
++	return (error);
++}
++
+ static void
+ sdiobdiscover(void *context, int pending __unused)
+ {
+ 	struct cam_periph *periph;
+ 	struct sdiob_softc *sc;
+-	union ccb *ccb;
++	union ccb *ccb, *ios_ccb;
+ 	int error;
+ 
+ 	KASSERT(context != NULL, ("%s: context is NULL\n", __func__));
+@@ -1626,6 +1746,11 @@ sdiobdiscover(void *context, int pending __unused)
+ 	 * max block size, and whatever else we deem necessary.
+ 	 */
+ 	error = sdiob_get_card_info(sc);
++	if (error == 0 && (periph->flags & CAM_PERIPH_INVALID) == 0 &&
++	    (ios_ccb = xpt_alloc_ccb_nowait()) != NULL) {
++		(void)sdiob_bus_setup(sc, ios_ccb);
++		xpt_free_ccb(ios_ccb);
++	}
+ 	if ((periph->flags & CAM_PERIPH_INVALID) != 0)
+ 		error = ENXIO;
+ 	if (error == 0)

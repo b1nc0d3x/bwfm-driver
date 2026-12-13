@@ -1,0 +1,51 @@
+Kernel changes the sdiob (MMCCAM) build of bwfm_sdio needs.
+
+Base: FreeBSD main b98a1046153e (2026-12-08) with these open reviews
+applied in this order: D62556, D62571, D62574, D62575.  The three diffs
+here apply in order on top of that.  The net80211 patch for main is
+also needed, as on the mmc(4) path.
+
+01-sdhci-sdio-irq-keep-status-enables.diff
+	A fix to D62574.  Masking or re-arming the card interrupt wrote
+	slot->intmask to SDHCI_INT_ENABLE.  During a command that value
+	is the signal mask and lacks the response bit, so the response
+	status was never latched and the command ended in a 10 second
+	"Controller timeout".  Only the card interrupt bit of the status
+	enable register is changed now.
+
+02-sdiob-bus-width-and-speed.diff
+	The probe leaves an SDIO card in identification mode, 1 data line
+	at 400 kHz, and nothing raised it (only the memory card driver
+	does that for itself).  sdiob now moves the card and the host to
+	4 lines and to high speed when both support it.
+
+03-sdiob-card-reset.diff
+	A reset method in sdio_if: write RES in the CCCR, put the host
+	back in identification mode, run CMD5, CMD3 and CMD7 again, set
+	the bus up again and restore the interrupt enables.  A driver
+	needs it to load firmware a second time without a reboot.
+
+The hw.sdiob.fast_bus tunable and sysctl (default 1) turns 02 off.
+
+Only the three diffs together were built and run; 02 on its own was
+checked to apply, not compiled.
+
+Measured on a Pi 4 (BCM43455), kernel config GENERIC-MMCCAM plus DDB,
+with INVARIANTS and WITNESS:
+
+	01: controller timeouts in 210 s after load: 17 without, 0 with
+	02, same kernel and driver, three iperf3 runs of 20 s:
+	    bus left at 1-bit 400 kHz: load to joined 63 s,
+	        send 0.5 Mbit/s, receive 0.3 Mbit/s
+	    4-bit, high speed, 50 MHz: load to joined 7 s,
+	        send 45 to 48 Mbit/s, receive 32 to 37 Mbit/s
+	03: load, join, ping, unload: 6 of 6 rounds; without it the
+	    firmware loads once per boot
+	driver suite on the three together: 12 pass, 0 fail, 1 skip
+	    (WPA3 access point not up), send 47.1, receive 36.0 Mbit/s
+	same iperf3 test on mmc(4) with the sdio_func patch: 47.0 and 37.0
+
+Known and left alone, both older than D62574: the card insert and
+remove path in sdhci.c writes slot->intmask to SDHCI_INT_ENABLE the
+same way 01 stops the card interrupt code doing, and sdhci_exec_tuning
+restores a saved intmask that can undo a card interrupt change.

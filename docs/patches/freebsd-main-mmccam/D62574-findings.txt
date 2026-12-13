@@ -1,0 +1,50 @@
+Findings from reading and testing D62574 ("sdio: add in-band SDIO
+interrupt delivery") on a Pi 4, 2026-12-08.  Diff as posted on 12-07.
+Nothing here has been sent to anyone.
+
+Proven by test on hardware
+
+A. sdhci_sdio_irq_mask_locked() and sdhci_sdio_irq_control() write
+   slot->intmask to SDHCI_INT_ENABLE.  During a command that value lacks
+   SDHCI_INT_RESPONSE, so the response is never latched and the command
+   ends in a 10 s "Controller timeout".  17 timeouts in 210 s; 0 with
+   01-sdhci-sdio-irq-keep-status-enables.diff.
+
+B. sdiob_irq_task(): when the CCCR INT_PENDING read fails it returns
+   with the host interrupt masked and nothing re-arms it.  One forced
+   failure: 1257 interrupts in the 4 s before, 0 in the 10 s after.
+
+C. sdhci_sdio_irq_task(): xpt_async() drops the event when its
+   allocation fails, and xpt_create_path() can fail too.  Same result.
+   One dropped event: 1264 interrupts before, 0 after.
+
+   In B and C traffic went on at 37 Mbit/s only because bwfm also
+   polls.  A driver without a poll would stop receiving.
+
+D. devctl detach sdiob0, then devctl attach sdiob0: both return 0, and
+   the bridge is dead afterwards (sdio_state DEAD, irq_stopping set).
+
+Confirmed by reading, not reproduced
+
+E. sdiob_register_irq() and sdiob_unregister_irq() return EBUSY while
+   irq_configuring is set, which includes the ACK window of
+   sdiob_irq_task().  An unregister that fails there leaves a handler
+   registered after its driver unloads.  0 hits in 25 load and unload
+   rounds with traffic.
+
+F. Handlers run from taskqueue_thread, which has one thread for the
+   whole kernel, and are required to clear their source (card I/O,
+   sleeping) before they return.  Not measured: the DTrace probe on
+   sdiob_irq_task was not available.
+
+G. Only the sdhci core implements the new SIM call.  Hosts on mmc_sim
+   (dwmmc, aw_mmc, rtsx) return EOPNOTSUPP, so they get no interrupts.
+
+H. sdiob_detach() returns an error from sdiob_shutdown_irqs() after the
+   children are already detached; sdiob_remove_task() gives up, keeping
+   its periph reference, when a child refuses to detach.
+
+Not tested: a handler that never clears its source; the
+bcm2835_sdhost.c change (no Pi 3 on FreeBSD here).
+
+Test switches used for B, C and E exist only in the local test tree.

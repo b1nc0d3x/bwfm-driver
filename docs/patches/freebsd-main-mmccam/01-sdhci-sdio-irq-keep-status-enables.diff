@@ -1,0 +1,52 @@
+diff --git a/sys/dev/sdhci/sdhci.c b/sys/dev/sdhci/sdhci.c
+index 4454ecf0270a..ee5661c8c469 100644
+--- a/sys/dev/sdhci/sdhci.c
++++ b/sys/dev/sdhci/sdhci.c
+@@ -2746,6 +2746,24 @@ sdhci_generic_write_ivar(device_t bus, device_t child, int which,
+ }
+ 
+ #ifdef MMCCAM
++/*
++ * Change only the card interrupt bit of the status enable register.  The
++ * rest of slot->intmask is the signal mask, and while a command is in
++ * flight it lacks bits (the response, the DMA boundary) whose status must
++ * still be latched.
++ */
++static void
++sdhci_sdio_irq_write_enables(struct sdhci_slot *slot)
++{
++	uint32_t ien;
++
++	SDHCI_ASSERT_LOCKED(slot);
++	ien = RD4(slot, SDHCI_INT_ENABLE) & ~SDHCI_INT_CARD_INT;
++	ien |= slot->intmask & SDHCI_INT_CARD_INT;
++	WR4(slot, SDHCI_INT_ENABLE, ien);
++	WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask);
++}
++
+ static void
+ sdhci_sdio_irq_mask_locked(struct sdhci_slot *slot, uint8_t state)
+ {
+@@ -2753,8 +2771,7 @@ sdhci_sdio_irq_mask_locked(struct sdhci_slot *slot, uint8_t state)
+ 	SDHCI_ASSERT_LOCKED(slot);
+ 	slot->sdio_irq_state = state;
+ 	slot->intmask &= ~SDHCI_INT_CARD_INT;
+-	WR4(slot, SDHCI_INT_ENABLE, slot->intmask);
+-	WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask);
++	sdhci_sdio_irq_write_enables(slot);
+ }
+ 
+ static int
+@@ -2796,10 +2813,8 @@ sdhci_sdio_irq_control(struct sdhci_slot *slot, uint8_t action)
+ 		error = EINVAL;
+ 		break;
+ 	}
+-	if (error == 0) {
+-		WR4(slot, SDHCI_INT_ENABLE, slot->intmask);
+-		WR4(slot, SDHCI_SIGNAL_ENABLE, slot->intmask);
+-	}
++	if (error == 0)
++		sdhci_sdio_irq_write_enables(slot);
+ 	SDHCI_UNLOCK(slot);
+ 	return (error);
+ }
