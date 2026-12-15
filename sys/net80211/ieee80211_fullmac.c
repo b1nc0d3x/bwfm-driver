@@ -954,6 +954,18 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	fmac_vap_hooks(vap, &hooks);
 	if (hooks.fv_newstate == NULL)
 		return (EINVAL);
+	/*
+	 * A vap that is down stays in INIT.  SIOCSIFFLAGS starts a vap
+	 * only from INIT and stops only a running one, so a state left
+	 * behind by a late firmware event or join could never be undone.
+	 * The error makes net80211 treat the step as not taken.  With
+	 * several vaps this also refuses net80211's scan on a vap that is
+	 * down while another one runs.
+	 */
+	IEEE80211_LOCK_ASSERT(ic);
+	if (nstate != IEEE80211_S_INIT &&
+	    !ieee80211_vap_ifp_check_is_running(vap))
+		return (ENETDOWN);
 	fs = fmac_lookup(ic);
 	if (fs == NULL)		/* detaching: plain net80211 */
 		return (hooks.fv_newstate(vap, nstate, arg));
@@ -1511,33 +1523,6 @@ fmac_repair_running(struct ieee80211vap *vap)
 		    "that was not running; marked it running\n");
 }
 
-int
-ieee80211_fmac_link_up(struct ieee80211com *ic,
-    const uint8_t bssid[IEEE80211_ADDR_LEN])
-{
-	struct ieee80211vap *vap;
-
-	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
-		if (vap->iv_opmode != IEEE80211_M_STA)
-			continue;
-		if (vap->iv_bss == NULL || vap->iv_bss->ni_chan == NULL ||
-		    vap->iv_bss->ni_chan == IEEE80211_CHAN_ANYC)
-			return (ENOENT);
-		if (vap->iv_state != IEEE80211_S_AUTH &&
-		    vap->iv_state != IEEE80211_S_ASSOC)
-			return (ENOENT);
-		if (bssid != NULL)
-			memcpy(vap->iv_bss->ni_bssid, bssid,
-			    IEEE80211_ADDR_LEN);
-		fmac_repair_running(vap);
-		(void)ieee80211_new_state(vap, IEEE80211_S_RUN, -1);
-		fmac_apply_powersave(vap);
-		fmac_sig_start(ic);
-		return (0);
-	}
-	return (ENOENT);
-}
-
 /* the state a vap ends in once its queued transitions have run */
 static enum ieee80211_state
 fmac_last_state(const struct ieee80211vap *vap)
@@ -1546,6 +1531,64 @@ fmac_last_state(const struct ieee80211vap *vap)
 		return (vap->iv_state);
 	return (vap->iv_nstates[(vap->iv_nstate_b + vap->iv_nstate_n - 1) %
 	    NET80211_IV_NSTATE_NUM]);
+}
+
+/* the locked part of ieee80211_fmac_link_up, for one station vap */
+static int
+fmac_link_up_locked(struct ieee80211vap *vap,
+    const uint8_t bssid[IEEE80211_ADDR_LEN])
+{
+	enum ieee80211_state last;
+
+	IEEE80211_LOCK_ASSERT(vap->iv_ic);
+	if (vap->iv_bss == NULL || vap->iv_bss->ni_chan == NULL ||
+	    vap->iv_bss->ni_chan == IEEE80211_CHAN_ANYC)
+		return (ENOENT);
+	if (vap->iv_state != IEEE80211_S_AUTH &&
+	    vap->iv_state != IEEE80211_S_ASSOC)
+		return (ENOENT);
+	/*
+	 * The com lock is held here and fmac_repair_running takes it again;
+	 * net80211's com lock is recursive, so the repair runs under it.
+	 */
+	fmac_repair_running(vap);
+	/* fmac_newstate would refuse RUN on a vap that is down. */
+	if (!ieee80211_vap_ifp_check_is_running(vap))
+		return (ENETDOWN);
+	last = fmac_last_state(vap);
+	/* An earlier link-up already queued RUN; one is enough. */
+	if (last == IEEE80211_S_RUN)
+		return (0);
+	/* A queued INIT or SCAN has the last word. */
+	if (last != IEEE80211_S_AUTH && last != IEEE80211_S_ASSOC)
+		return (ENOENT);
+	if (bssid != NULL)
+		memcpy(vap->iv_bss->ni_bssid, bssid, IEEE80211_ADDR_LEN);
+	(void)ieee80211_new_state_locked(vap, IEEE80211_S_RUN, -1);
+	return (0);
+}
+
+int
+ieee80211_fmac_link_up(struct ieee80211com *ic,
+    const uint8_t bssid[IEEE80211_ADDR_LEN])
+{
+	struct ieee80211vap *vap;
+	int error;
+
+	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
+		if (vap->iv_opmode != IEEE80211_M_STA)
+			continue;
+		/* The com lock holds iv_bss, the state and a down in place. */
+		IEEE80211_LOCK(ic);
+		error = fmac_link_up_locked(vap, bssid);
+		IEEE80211_UNLOCK(ic);
+		if (error != 0)
+			return (error);
+		fmac_apply_powersave(vap);
+		fmac_sig_start(ic);
+		return (0);
+	}
+	return (ENOENT);
 }
 
 /* firmware says the link dropped: rescan, as after a beacon miss */
@@ -1935,19 +1978,24 @@ ieee80211_fmac_roamed(struct ieee80211com *ic,
 	struct ieee80211_scan_entry se;
 	struct ieee80211_channel *chan;
 	struct ieee80211vap *vap;
+	bool joined, same;
 	int error, i;
 
 	if (fs == NULL)
 		return (ENXIO);
+	IEEE80211_LOCK(ic);
 	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next)
 		if (vap->iv_opmode == IEEE80211_M_STA &&
 		    vap->iv_state == IEEE80211_S_RUN && vap->iv_bss != NULL)
 			break;
+	same = vap != NULL &&
+	    IEEE80211_ADDR_EQ(vap->iv_bss->ni_bssid, bb->fb_bssid);
+	IEEE80211_UNLOCK(ic);
 	if (vap == NULL) {
 		fmac_release(fs);
 		return (ENOENT);
 	}
-	if (IEEE80211_ADDR_EQ(vap->iv_bss->ni_bssid, bb->fb_bssid)) {
+	if (same) {
 		fmac_release(fs);
 		return (0);
 	}
@@ -1957,8 +2005,23 @@ ieee80211_fmac_roamed(struct ieee80211com *ic,
 		return (error);
 	}
 
+	/*
+	 * No join on a vap that went down or is leaving RUN: fmac_newstate
+	 * would refuse its AUTH step and the wait below would time out.
+	 * The com lock keeps a down from landing before the join.
+	 */
+	IEEE80211_LOCK(ic);
+	if (!ieee80211_vap_ifp_check_is_running(vap) ||
+	    fmac_last_state(vap) != IEEE80211_S_RUN) {
+		IEEE80211_UNLOCK(ic);
+		ieee80211_ies_cleanup(&se.se_ies);
+		fmac_release(fs);
+		return (ENETDOWN);
+	}
 	fs->fs_roaming = true;
-	if (ieee80211_sta_join(vap, chan, &se) == 0) {
+	joined = ieee80211_sta_join(vap, chan, &se) != 0;
+	IEEE80211_UNLOCK(ic);
+	if (!joined) {
 		fs->fs_roaming = false;
 		error = EIO;
 	} else {

@@ -57,7 +57,7 @@
 #include <net/if_media.h>
 #include <net/ethernet.h>
 
-#include <dev/mmc/sdio_func.h>
+#include <dev/bwfm/bwfm_sdio_bus.h>
 
 #include "bwfmvar.h"
 #include "bwfmreg.h"
@@ -327,6 +327,34 @@ bwfm_sdpcm_set_rxfail(struct bwfm_sdpcm_state *st,
 	mtx_unlock(&st->sp_lock);
 }
 
+/* Install the callback that recovers from a failed frame write. */
+void
+bwfm_sdpcm_set_txfail(struct bwfm_sdpcm_state *st,
+    bwfm_sdpcm_txfail_cb_t cb, void *arg)
+{
+	if (st == NULL)
+		return;
+	mtx_lock(&st->sp_lock);
+	st->txfail_cb = cb;
+	st->txfail_arg = arg;
+	mtx_unlock(&st->sp_lock);
+}
+
+/* A frame write failed part way: have the chip drop what it got. */
+static void
+bwfm_sdpcm_txfail(struct bwfm_sdpcm_state *st)
+{
+	bwfm_sdpcm_txfail_cb_t cb;
+	void *arg;
+
+	mtx_lock(&st->sp_lock);
+	cb = st->txfail_cb;
+	arg = st->txfail_arg;
+	mtx_unlock(&st->sp_lock);
+	if (cb != NULL)
+		cb(arg);
+}
+
 /* Install the block-mode CMD53 callback. */
 void
 bwfm_sdpcm_set_blocks(struct bwfm_sdpcm_state *st,
@@ -395,6 +423,8 @@ bwfm_sdpcm_tx_ctrlframe(struct bwfm_sdpcm_state *st, device_t f2_dev,
 	    st->f2_blksize);
 
 	err = bwfm_sdpcm_f2_xfer(st, f2_dev, st->f2_addr, bounce, padded, true);
+	if (err != 0)
+		bwfm_sdpcm_txfail(st);
 
 	zfree(bounce, M_BWFM_SDPCM);	/* may hold key material */
 	return (err);
@@ -484,6 +514,8 @@ bwfm_sdpcm_tx_dataframe(struct bwfm_sdpcm_state *st, device_t f2_dev,
 	m_freem(m);
 
 	err = bwfm_sdpcm_f2_xfer(st, f2_dev, st->f2_addr, bounce, padded, true);
+	if (err != 0)
+		bwfm_sdpcm_txfail(st);
 
 	free(bounce, M_BWFM_SDPCM);
 	return (err);

@@ -23,6 +23,7 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
+#include <sys/limits.h>
 #include <sys/bus.h>
 #include <sys/endian.h>
 #include <sys/firmware.h>
@@ -1682,6 +1683,8 @@ bwfm_scan_done_task(void *arg, int pending)
 static int	bwfm_sta_join_from_cache(struct bwfm_softc *sc);
 
 static int	bwfm_scb_authorize(struct bwfm_softc *, const uint8_t[6]);
+static bool	bwfm_vap_bssid(struct ieee80211vap *,
+		    uint8_t[IEEE80211_ADDR_LEN]);
 
 /* frames we must send before silence counts as a dead link */
 #define	BWFM_LH_MIN_TX	5
@@ -1699,6 +1702,8 @@ static int	bwfm_scb_authorize(struct bwfm_softc *, const uint8_t[6]);
 static void
 bwfm_link_ran(struct bwfm_softc *sc, struct ieee80211vap *vap)
 {
+	struct ieee80211_node *ni;
+
 	/*
 	 * net80211 was fast-forwarded to RUN without parsing a real
 	 * association response, so the bss node's association ID stays
@@ -1708,10 +1713,17 @@ bwfm_link_ran(struct bwfm_softc *sc, struct ieee80211vap *vap)
 	 * driver.  The FullMAC firmware owns the real association; give
 	 * net80211 a valid-looking (nonzero) AID so the data path opens.
 	 */
-	if (vap->iv_bss != NULL && vap->iv_bss->ni_associd == 0) {
-		vap->iv_bss->ni_associd = 1;
-		vap->iv_bss->ni_flags |= IEEE80211_NODE_ASSOCID;
+	/* The com lock keeps iv_bss in place; the reference outlasts it. */
+	IEEE80211_LOCK(vap->iv_ic);
+	ni = vap->iv_bss;
+	if (ni != NULL) {
+		if (ni->ni_associd == 0) {
+			ni->ni_associd = 1;
+			ni->ni_flags |= IEEE80211_NODE_ASSOCID;
+		}
+		(void)ieee80211_ref_node(ni);
 	}
+	IEEE80211_UNLOCK(vap->iv_ic);
 	/*
 	 * FullMAC port authorization.  When the firmware ran the
 	 * 4-way itself (fw supplicant, sup_wpa=1) there is no host
@@ -1721,9 +1733,8 @@ bwfm_link_ran(struct bwfm_softc *sc, struct ieee80211vap *vap)
 	 * link-up means the 4-way completed and keys are plumbed in
 	 * the chip, so open the port here to let data flow.
 	 */
-	if (sc->sc_sup_wpa_current != 0 &&
-	    vap != NULL && vap->iv_bss != NULL) {
-		ieee80211_node_authorize(vap->iv_bss);
+	if (sc->sc_sup_wpa_current != 0 && ni != NULL) {
+		ieee80211_node_authorize(ni);
 		/*
 		 * Also authorize the chip data-plane SCB, or the
 		 * fw drops every data frame despite the completed
@@ -1731,10 +1742,12 @@ bwfm_link_ran(struct bwfm_softc *sc, struct ieee80211vap *vap)
 		 * bwfm_fmop_set_key; the fw-supplicant path never
 		 * calls set_key, so do it here on link-up.
 		 */
-		(void)bwfm_scb_authorize(sc, vap->iv_bss->ni_bssid);
+		(void)bwfm_scb_authorize(sc, ni->ni_bssid);
 		device_printf(sc->sc_dev, "link task: authorized 802.1x port "
 		    "+ SCB data plane (fw supplicant)\n");
 	}
+	if (ni != NULL)
+		ieee80211_free_node(ni);
 	/* a fresh link starts with a clean slate */
 	sc->sc_lh_rx_seen = atomic_load_int(&sc->sc_lh_rx);
 	sc->sc_lh_tx_base = atomic_load_int(&sc->sc_lh_tx);
@@ -1861,7 +1874,7 @@ bwfm_link_task(void *arg, int pending)
 	static const uint8_t zerobssid[IEEE80211_ADDR_LEN];
 	struct bwfm_softc *sc = arg;
 	struct ieee80211vap *vap;
-	struct ieee80211_node *ni;
+	uint8_t bssid[IEEE80211_ADDR_LEN];
 	bool stale;
 
 
@@ -1896,16 +1909,16 @@ bwfm_link_task(void *arg, int pending)
 	 */
 	/* net80211 still holds an older BSS than the one the firmware joined */
 	stale = vap->iv_opmode == IEEE80211_M_STA &&
-	    sc->sc_join_ssid_len != 0 && vap->iv_bss != NULL &&
+	    sc->sc_join_ssid_len != 0 && bwfm_vap_bssid(vap, bssid) &&
 	    !IEEE80211_ADDR_EQ(sc->sc_join_bssid, zerobssid) &&
-	    !IEEE80211_ADDR_EQ(vap->iv_bss->ni_bssid, zerobssid) &&
-	    !IEEE80211_ADDR_EQ(vap->iv_bss->ni_bssid, sc->sc_join_bssid);
+	    !IEEE80211_ADDR_EQ(bssid, zerobssid) &&
+	    !IEEE80211_ADDR_EQ(bssid, sc->sc_join_bssid);
 	bwfm_assoc_ies(sc);
 	if (stale)
 		device_printf(sc->sc_dev,
 		    "link task: vap is on %6D but the firmware "
 		    "joined %6D; joining it from the cache\n",
-		    vap->iv_bss->ni_bssid, ":", sc->sc_join_bssid, ":");
+		    bssid, ":", sc->sc_join_bssid, ":");
 	else if (ieee80211_fmac_link_up(&sc->sc_ic, NULL) == 0) {
 		device_printf(sc->sc_dev,
 		    "link task: framework walked vap to RUN\n");
@@ -1948,6 +1961,9 @@ bwfm_link_task(void *arg, int pending)
 
 		device_printf(sc->sc_dev, "link task: vap state=%d, "
 		    "sta_join_from_cache rc=%d\n", vap->iv_state, rc);
+		/* The vap went down while this task slept. */
+		if (rc == ENETDOWN)
+			return;
 		if (rc != 0) {
 			/* Nothing to join to in cache yet.  Kick a scan so
 			 * the next LINK up has a populated cache to anchor
@@ -1980,7 +1996,6 @@ bwfm_link_task(void *arg, int pending)
 		    "after sta_join (state=%d)\n", vap->iv_state);
 		return;
 	}
-	ni = vap->iv_bss;
 	/* The firmware reports one join by both LINK and SET_SSID. */
 	if (vap->iv_state == IEEE80211_S_RUN) {
 		BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
@@ -1988,9 +2003,8 @@ bwfm_link_task(void *arg, int pending)
 		return;
 	}
 	device_printf(sc->sc_dev,
-	    "link task: vap state=%d ni_chan=%p; framework declined "
-	    "and no cache fallback applies\n",
-	    vap->iv_state, ni ? ni->ni_chan : NULL);
+	    "link task: vap state=%d; framework declined "
+	    "and no cache fallback applies\n", vap->iv_state);
 }
 
 /*
@@ -2058,8 +2072,7 @@ bwfm_scb_authorize(struct bwfm_softc *sc, const uint8_t ap_mac[6])
 	    buf, sizeof(buf));
 	device_printf(sc->sc_dev,
 	    "scb_authorize: ap=%02x:%02x:%02x:%02x:%02x:%02x rc=%d\n",
-	    ap_mac[0], ap_mac[1], ap_mac[2], ap_mac[3], ap_mac[4],
-	    ap_mac[5], error);
+	    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], error);
 	return (error);
 }
 
@@ -2215,11 +2228,29 @@ bwfm_detach_leave(struct bwfm_softc *sc)
 	atomic_store_bool(&sc->sc_link_up, false);
 }
 
-static void
-bwfm_leave(struct bwfm_softc *sc, const struct ieee80211vap *vap)
+/* copy the vap's BSSID under the com lock; false when it has no BSS */
+static bool
+bwfm_vap_bssid(struct ieee80211vap *vap, uint8_t bssid[IEEE80211_ADDR_LEN])
 {
-	bwfm_leave_bss(sc, vap != NULL && vap->iv_bss != NULL ?
-	    vap->iv_bss->ni_bssid : NULL);
+	bool have = false;
+
+	if (vap == NULL)
+		return (false);
+	IEEE80211_LOCK(vap->iv_ic);
+	if (vap->iv_bss != NULL) {
+		IEEE80211_ADDR_COPY(bssid, vap->iv_bss->ni_bssid);
+		have = true;
+	}
+	IEEE80211_UNLOCK(vap->iv_ic);
+	return (have);
+}
+
+static void
+bwfm_leave(struct bwfm_softc *sc, struct ieee80211vap *vap)
+{
+	uint8_t bssid[IEEE80211_ADDR_LEN];
+
+	bwfm_leave_bss(sc, bwfm_vap_bssid(vap, bssid) ? bssid : NULL);
 }
 
 /* tear down a virtual wifi interface */
@@ -3608,6 +3639,7 @@ bwfm_assoc_task(void *arg, int pending __unused)
 	struct bwfm_softc *sc = arg;
 	struct ieee80211vap *vap;
 	struct ieee80211_node *ni;
+	enum ieee80211_state state;
 	bool wpa_vap;
 	int error;
 
@@ -3643,22 +3675,25 @@ bwfm_assoc_task(void *arg, int pending __unused)
 
 	/* A join that waited is stale once the vap has left AUTH/ASSOC. */
 	IEEE80211_LOCK(vap->iv_ic);
-	if (vap->iv_state != IEEE80211_S_AUTH &&
-	    vap->iv_state != IEEE80211_S_ASSOC) {
+	state = vap->iv_state;
+	if (state != IEEE80211_S_AUTH && state != IEEE80211_S_ASSOC) {
 		IEEE80211_UNLOCK(vap->iv_ic);
 		BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
 		    "assoc task: vap in %s, join dropped\n",
-		    ieee80211_state_name[vap->iv_state]);
+		    ieee80211_state_name[state]);
 		return;
 	}
-	IEEE80211_UNLOCK(vap->iv_ic);
+	if (vap->iv_bss == NULL) {
+		IEEE80211_UNLOCK(vap->iv_ic);
+		return;
+	}
+	/* The joins sleep; hold iv_bss so a reconfigure can't free it. */
+	ni = ieee80211_ref_node(vap->iv_bss);
+	/* fmop_assoc reads the stamp under the same com lock. */
 	sc->sc_last_assoc_ticks = ticks;
 	sc->sc_assoc_ticks_set = true;
+	IEEE80211_UNLOCK(vap->iv_ic);
 
-	/* The joins sleep; hold iv_bss so a reconfigure can't free it. */
-	if (vap->iv_bss == NULL)
-		return;
-	ni = ieee80211_ref_node(vap->iv_bss);
 	if (atomic_load_bool(&sc->sc_wpa_pmk_raw_set))
 		error = bwfm_join_wpa2(sc, ni);
 	else if (wpa_vap)
@@ -3677,9 +3712,11 @@ bwfm_fmop_assoc(struct ieee80211com *ic, const struct ieee80211_fmac_assoc *fa)
 {
 	struct bwfm_softc *sc = ic->ic_softc;
 	struct ieee80211vap *vap = TAILQ_FIRST(&ic->ic_vaps);
-	int now, delay;
+	u_int elapsed, gap;
+	int delay;
 
 	(void)fa;	/* helpers read iv_bss directly */
+	IEEE80211_LOCK_ASSERT(ic);
 	if (vap == NULL || vap->iv_bss == NULL)
 		return (EINVAL);
 
@@ -3690,12 +3727,13 @@ bwfm_fmop_assoc(struct ieee80211com *ic, const struct ieee80211_fmac_assoc *fa)
 	 * well inside net80211's 2 s AUTH timer (IEEE80211_TRANS_WAIT).
 	 */
 #define	BWFM_ASSOC_MIN_INTERVAL_MS	1000
-	now = ticks;
+	elapsed = (u_int)ticks - (u_int)sc->sc_last_assoc_ticks;
+	gap = MSEC_2_TICKS(BWFM_ASSOC_MIN_INTERVAL_MS);
+	KASSERT(gap <= INT_MAX, ("%s: gap %u ticks", __func__, gap));
 	delay = 0;
-	if (sc->sc_assoc_ticks_set && now - sc->sc_last_assoc_ticks <
-	    MSEC_2_TICKS(BWFM_ASSOC_MIN_INTERVAL_MS)) {
-		delay = MSEC_2_TICKS(BWFM_ASSOC_MIN_INTERVAL_MS) -
-		    (now - sc->sc_last_assoc_ticks);
+	if (sc->sc_assoc_ticks_set && elapsed < gap) {
+		/* 0 < gap - elapsed <= gap <= INT_MAX */
+		delay = (int)(gap - elapsed);
 		BWFM_DPRINTF(sc, BWFM_DEBUG_STATE,
 		    "fmop_assoc: delayed %d ms\n",
 		    delay * 1000 / hz);
@@ -3790,7 +3828,6 @@ bwfm_disassoc_task(void *arg, int pending __unused)
 	struct bwfm_softc *sc = arg;
 	struct bwfm_scb_val_le sv;
 	struct ieee80211vap *vap;
-	struct ieee80211_node *ni;
 	u_int reason;
 	int error;
 
@@ -3813,8 +3850,7 @@ bwfm_disassoc_task(void *arg, int pending __unused)
 	reason = atomic_swap_int(&sc->sc_disassoc_reason, 0);
 	sv.val = htole32(reason != 0 ? reason : 3);
 	vap = TAILQ_FIRST(&sc->sc_ic.ic_vaps);
-	if (vap != NULL && (ni = vap->iv_bss) != NULL)
-		memcpy(sv.ea, ni->ni_bssid, 6);
+	(void)bwfm_vap_bssid(vap, sv.ea);
 
 	atomic_add_int(&sc->sc_leave_seq, 1);
 	error = bwfm_dcmd_set(sc, BWFM_C_DISASSOC, &sv, sizeof(sv));
@@ -5017,7 +5053,21 @@ bwfm_sta_join_from_cache(struct bwfm_softc *sc)
 		    sc->sc_join_bssid[4], sc->sc_join_bssid[5]);
 		return (ENOENT);
 	}
+	/*
+	 * No join on a vap that is down: it would swap iv_bss and the
+	 * channel for a move to AUTH that fmac_newstate refuses.  The com
+	 * lock keeps a down from landing between the check and the join.
+	 */
+	IEEE80211_LOCK(&sc->sc_ic);
+	if (sc->sc_ic.ic_nrunning == 0) {
+		IEEE80211_UNLOCK(&sc->sc_ic);
+		ieee80211_ies_cleanup(&lookup.se.se_ies);
+		device_printf(sc->sc_dev,
+		    "sta_join: no vap running, not joined\n");
+		return (ENETDOWN);
+	}
 	rv = ieee80211_sta_join(vap, lookup.se.se_chan, &lookup.se);
+	IEEE80211_UNLOCK(&sc->sc_ic);
 	ieee80211_ies_cleanup(&lookup.se.se_ies);
 	if (rv == 0) {
 		device_printf(sc->sc_dev, "sta_join refused the entry\n");

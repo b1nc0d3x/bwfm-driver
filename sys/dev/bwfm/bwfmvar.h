@@ -273,7 +273,8 @@ struct bwfm_softc {
 	volatile u_int			 sc_leave_seq;
 	u_int				 sc_join_leave_seq;
 	bool				 sc_join_seen;
-	int				 sc_last_assoc_ticks;	/* fmop_assoc spacing */
+	/* fmop_assoc spacing; both under IEEE80211_LOCK(&sc_ic) */
+	int				 sc_last_assoc_ticks;
 	bool				 sc_assoc_ticks_set;
 	time_t				 sc_last_disassoc_ts;	/* fmop_disassoc rate-limit */
 

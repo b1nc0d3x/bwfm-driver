@@ -139,6 +139,8 @@ typedef void (*bwfm_sdpcm_event_rx_cb_t)(void *arg,
  * rx_frames gave up on.
  */
 typedef void (*bwfm_sdpcm_rxfail_cb_t)(void *arg);
+/* txfail_cb does the same for a frame whose write to F2 failed. */
+typedef void (*bwfm_sdpcm_txfail_cb_t)(void *arg);
 /* Block-mode CMD53 of nblocks F2 blocks; 0 or an errno. */
 typedef int (*bwfm_sdpcm_blocks_cb_t)(void *arg, void *buf,
 	    size_t nblocks, bool write);
@@ -222,6 +224,8 @@ struct bwfm_sdpcm_state {
 	void				*event_rx_arg;
 	bwfm_sdpcm_rxfail_cb_t		rxfail_cb;
 	void				*rxfail_arg;
+	bwfm_sdpcm_txfail_cb_t		txfail_cb;
+	void				*txfail_arg;
 	bwfm_sdpcm_blocks_cb_t		blocks_cb;
 	void				*blocks_arg;
 	uint64_t			rx_cmd53;
@@ -345,6 +349,8 @@ void	bwfm_sdpcm_set_event_rx(struct bwfm_sdpcm_state *,
 	    bwfm_sdpcm_event_rx_cb_t cb, void *arg);
 void	bwfm_sdpcm_set_rxfail(struct bwfm_sdpcm_state *,
 	    bwfm_sdpcm_rxfail_cb_t cb, void *arg);
+void	bwfm_sdpcm_set_txfail(struct bwfm_sdpcm_state *,
+	    bwfm_sdpcm_txfail_cb_t cb, void *arg);
 void	bwfm_sdpcm_set_blocks(struct bwfm_sdpcm_state *,
 	    bwfm_sdpcm_blocks_cb_t cb, void *arg);
 

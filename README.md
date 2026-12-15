@@ -52,6 +52,8 @@ can be shipped.
   `docs/patches/freebsd-15.1/01-mmc-sdio-function-driver.diff`.
   [COMPATIBILITY.md](COMPATIBILITY.md) lists what each bus needs and
   which patches go with 802.11w and WPA3.
+  On a kernel built with MMCCAM, `bwfm_sdio` attaches under `sdiob(4)`
+  instead.
 - The net80211 cipher modules. The firmware does the encryption, but
   net80211 still needs `wlan_ccmp` (and `wlan_tkip` for TKIP group keys)
   loaded before keys can be installed, so load them first.
@@ -157,6 +159,7 @@ sys/dev/bwfm/
     if_bwfm_sdio.c          SDIO attach and firmware bring-up
     bwfm_sdpcm.c/.h         SDPCM framing (SDIO)
     bwfm_sdio_regs.h        SDIO core registers
+    bwfm_sdio_bus.h         SDIO bus calls for either SDIO stack
     if_bwfm_usb.c           USB attach and firmware download
 sys/net80211/
     ieee80211_fullmac.c/.h  FullMAC layer over net80211 (shared)

@@ -88,6 +88,7 @@
 
 #define	SBSDIO_FUNC1_FRAMECTRL		0x1000D
 #define	  SBSDIO_FRAMECTRL_RF_TERM	0x01	/* drop the frame being read */
+#define	  SBSDIO_FRAMECTRL_WF_TERM	0x02	/* drop the frame in flight */
 #define	SBSDIO_FUNC1_CHIPCLKCSR		0x1000E
 #define	SBSDIO_FUNC1_SDIOPULLUP		0x1000F
 

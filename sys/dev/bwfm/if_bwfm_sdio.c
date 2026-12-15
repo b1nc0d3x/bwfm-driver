@@ -64,13 +64,7 @@
 #include <net80211/ieee80211_var.h>
 
 #include <dev/mmc/mmcreg.h>		/* SD_IO_CCCR_FN_ENABLE/FN_READY */
-#include <dev/mmc/mmc_subr.h>		/* mmc_wait_for_cmd */
-#include <dev/mmc/bridge.h>		/* bus_width_4, bus_timing_hs */
-#include <dev/mmc/mmcbrvar.h>		/* mmcbr_set_bus_width, _clock */
-#include <dev/mmc/sdio_func.h>
-#include <dev/mmc/sdioreg.h>
-
-#include "mmcbus_if.h"
+#include <dev/bwfm/bwfm_sdio_bus.h>
 
 #include <dev/bwfm/bwfmvar.h>
 #include <dev/bwfm/bwfm_sdpcm.h>
@@ -620,6 +614,16 @@ set_blksize:
 	 * in F0 address space; IOBLKSZ is the 2-byte LE field at offset
 	 * 0x10..0x11.
 	 */
+#ifdef BWFM_SDIOB
+	/* sdiob tracks the block size, so it has to be the one to set it. */
+	err = SDIO_SET_BLOCK_SIZE(device_get_parent(sc->sc_dev), 1,
+	    sc->sc_blksize != 0 ? sc->sc_blksize : 64);
+	if (err != 0) {
+		device_printf(sc->sc_dev,
+		    "F1 enable: block size not set, err=%d\n", err);
+		return (err);
+	}
+#else
 	{
 		uint16_t blksize = sc->sc_blksize != 0 ? sc->sc_blksize : 64;
 		uint32_t fbr1_blksize_addr = SD_IO_FBR_START_F(1) +
@@ -644,6 +648,7 @@ set_blksize:
 		BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO,
 		    "F1 FBR.IOBLKSZ programmed to %u\n", blksize);
 	}
+#endif
 	return (0);
 }
 
@@ -1027,6 +1032,13 @@ SYSCTL_INT(_hw_bwfm_sdio, OID_AUTO, bus_khz, CTLFLAG_RDTUN,
     "SDIO bus clock in kHz to switch to at attach (0 keeps the bus "
     "layer's clock; above 25000 also enables high speed)");
 
+#ifdef BWFM_SDIOB
+/* sdiob sets the bus width and clock when it finds the card. */
+static void
+bwfm_sdio_bus_speedup(struct bwfm_sdio_softc *sc __unused)
+{
+}
+#else
 static void
 bwfm_sdio_bus_speedup(struct bwfm_sdio_softc *sc)
 {
@@ -1090,6 +1102,7 @@ set_clock:
 	    bwfm_sdio_bus_width == 4 ? 4 : 1,
 	    hs ? "high speed" : "default speed", clock / 1000);
 }
+#endif
 
 static int
 bwfm_sdio_pin_host_irq(struct bwfm_sdio_softc *sc, int cpu)
@@ -1100,7 +1113,12 @@ bwfm_sdio_pin_host_irq(struct bwfm_sdio_softc *sc, int cpu)
 	cpuset_t cs;
 	int irq, err;
 
+#ifdef BWFM_SDIOB
+	/* sdiob hangs straight off the host controller. */
+	mmcbus = sc->sc_sdio_bus;
+#else
 	mmcbus = device_get_parent(sc->sc_sdio_bus);
+#endif
 	if (mmcbus == NULL)
 		return (ENXIO);
 	sdhci = device_get_parent(mmcbus);
@@ -1188,6 +1206,7 @@ static int bwfm_sdio_cmd53_max_blocks = 0;
  */
 static int bwfm_sdio_byte_chunk = 64;
 
+#ifndef BWFM_SDIOB
 /* One command with the mmc bus held, as mmc_wait_for_request() requires. */
 static int
 bwfm_sdio_wait_for_cmd(device_t mmcbus, device_t dev, struct mmc_command *cmd)
@@ -1200,6 +1219,7 @@ bwfm_sdio_wait_for_cmd(device_t mmcbus, device_t dev, struct mmc_command *cmd)
 	MMCBUS_RELEASE_BUS(mmcbus, mmcbus);
 	return (err);
 }
+#endif
 
 /* The F2 block size to program: 512 unless set to 256. */
 static uint16_t
@@ -1208,6 +1228,52 @@ bwfm_sdio_f2_blksize_get(void)
 	return (bwfm_sdio_f2_blksize == 256 ? 256 : 512);
 }
 
+#ifdef BWFM_SDIOB
+/* Whole blocks on the F2 FIFO; sdiob sends them as one block-mode CMD53. */
+static int
+bwfm_sdio_f2_blocks(void *arg, void *buf, size_t nblocks, bool write)
+{
+	struct bwfm_sdio_softc *sc = arg;
+	device_t f2;
+
+	f2 = sc->sc_f2_dev;
+	if (f2 == NULL)
+		return (ENXIO);
+	if (nblocks == 0 || nblocks > BWFM_SDIO_CMD53_MAX_BLOCKS)
+		return (EINVAL);
+	if (write)
+		return (SDIO_WRITE_EXTENDED(device_get_parent(f2), 2, 0x8000,
+		    nblocks * 512, buf, false));
+	return (SDIO_READ_EXTENDED(device_get_parent(f2), 2, 0x8000,
+	    nblocks * 512, buf, false));
+}
+
+/* Whole blocks to or from the F1 backplane window. */
+static int
+bwfm_sdio_cmd53_block_xfer(struct bwfm_sdio_softc *sc, uint32_t off,
+    void *buf, size_t nblocks, size_t blocksize, bool write)
+{
+	device_t bus = device_get_parent(sc->sc_dev);
+	uint8_t fn = sdio_get_func_num(sc->sc_dev);
+	int err;
+
+	if (nblocks == 0 || nblocks > BWFM_SDIO_CMD53_MAX_BLOCKS)
+		return (EINVAL);
+	if (blocksize == 0)
+		return (EINVAL);
+	if (write)
+		err = SDIO_WRITE_EXTENDED(bus, fn, off, nblocks * blocksize,
+		    buf, true);
+	else
+		err = SDIO_READ_EXTENDED(bus, fn, off, nblocks * blocksize,
+		    buf, true);
+	if (err != 0)
+		device_printf(sc->sc_dev,
+		    "cmd53_block_xfer: err=%d off=0x%05x nblocks=%zu "
+		    "blocksize=%zu\n", err, off, nblocks, blocksize);
+	return (err);
+}
+#else
 /* One block-mode CMD53 on the F2 FIFO (fixed address). */
 static int
 bwfm_sdio_f2_blocks(void *arg, void *buf, size_t nblocks, bool write)
@@ -1318,6 +1384,7 @@ bwfm_sdio_cmd53_block_xfer(struct bwfm_sdio_softc *sc, uint32_t off,
 	}
 	return (0);
 }
+#endif
 
 /* write a block into the chip's RAM */
 static int
@@ -2056,6 +2123,25 @@ bwfm_sdio_chip_went_down(struct bwfm_sdio_softc *sc, bool power_cut)
  * being asserted must re-do those steps: the chip lost that state
  * along with CCCR.
  */
+#ifdef BWFM_SDIOB
+/* sdiob resets the card and brings it back; see sdio_if.m. */
+static int
+bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
+{
+	int err;
+
+	sx_assert(&sc->sc_chip_sx, SA_XLOCKED);
+	device_printf(sc->sc_dev, "soft-reset: card reset through sdiob\n");
+	err = SDIO_RESET(device_get_parent(sc->sc_dev));
+	if (err != 0) {
+		device_printf(sc->sc_dev, "soft-reset: failed err=%d\n", err);
+		return (err);
+	}
+	sc->sc_sbwad = 0;
+	bwfm_sdio_chip_went_down(sc, false);
+	return (0);
+}
+#else
 static int
 bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 {
@@ -2195,6 +2281,7 @@ bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 	bwfm_sdio_chip_went_down(sc, false);
 	return (0);
 }
+#endif
 
 /*
  * Release the ARM-CR4 core so it begins executing the firmware we
@@ -2425,6 +2512,13 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 					    bwfm_sdio_f2_blksize_get();
 					int br;
 
+#ifdef BWFM_SDIOB
+					/* sdiob tracks the block size. */
+					(void)fbr2;
+					br = SDIO_SET_BLOCK_SIZE(
+					    device_get_parent(sc->sc_dev), 2,
+					    f2_blksize);
+#else
 					/* F2 block size; sdhci uses 512-byte blocks. */
 					br = sdio_cccr_write_byte(sc->sc_dev, fbr2,
 					    f2_blksize & 0xff);
@@ -2432,6 +2526,7 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 						br = sdio_cccr_write_byte(sc->sc_dev,
 						    fbr2 + 1,
 						    (f2_blksize >> 8) & 0xff);
+#endif
 					if (br != 0) {
 						device_printf(sc->sc_dev,
 						    "release_cr4: F2.IOBLKSZ "
@@ -2776,7 +2871,6 @@ static void
 bwfm_sdio_print_escan_result(struct bwfm_sdio_softc *sc, uint32_t status,
     const void *data, size_t datalen)
 {
-	const struct bwfm_escan_results *res;
 	const struct bwfm_bss_info *bss;
 	char ssid[BWFM_MAX_SSID_LEN + 1];
 	uint16_t chanspec, capability;
@@ -2789,12 +2883,11 @@ bwfm_sdio_print_escan_result(struct bwfm_sdio_softc *sc, uint32_t status,
 		    status, datalen);
 		return;
 	}
-	if (datalen < sizeof(*res) + sizeof(*bss))
+	if (datalen < sizeof(struct bwfm_escan_results) + sizeof(*bss))
 		return;
 
-	res = (const struct bwfm_escan_results *)data;
 	bss = (const struct bwfm_bss_info *)(const void *)
-	    ((const uint8_t *)data + sizeof(*res));
+	    ((const uint8_t *)data + sizeof(struct bwfm_escan_results));
 
 	ssid_len = bss->ssid_len;
 	if (ssid_len > BWFM_MAX_SSID_LEN)
@@ -2959,6 +3052,40 @@ bwfm_sdio_rxfail(void *arg)
 	    "(count 0x%02x%02x)\n", hi, lo);
 }
 
+/*
+ * Recover from a frame write to F2 that failed part way.  The card is
+ * left in its transfer state waiting for the rest of the data, and
+ * every later command times out until it is taken out of it.  The SDIO
+ * specification (3.00, 4.9 and table 6-1) gives the way out: write the
+ * function number to the I/O Abort register of the CCCR.  Then the chip
+ * is told to throw away the part of the frame it holds, as Linux
+ * brcmf_sdio_txfail does.
+ */
+static void
+bwfm_sdio_txfail(void *arg)
+{
+	struct bwfm_sdio_softc *sc = arg;
+	uint8_t hi, lo;
+	int i;
+
+	/* Called from the frame write paths, which hold the chip lock. */
+	sx_assert(&sc->sc_chip_sx, SA_XLOCKED);
+	(void)sdio_cccr_write_byte(sc->sc_dev, SD_IO_CCCR_CTL, 2);
+	(void)sdio_write_byte(sc->sc_dev, SBSDIO_FUNC1_FRAMECTRL,
+	    SBSDIO_FRAMECTRL_WF_TERM);
+	for (i = 0; i < 3; i++) {
+		hi = lo = 0xff;
+		if (sdio_read_byte(sc->sc_dev, SBSDIO_FUNC1_WFRAMEBCHI,
+		    &hi) != 0 || sdio_read_byte(sc->sc_dev,
+		    SBSDIO_FUNC1_WFRAMEBCLO, &lo) != 0)
+			break;
+		if (hi == 0 && lo == 0)
+			return;
+	}
+	device_printf(sc->sc_dev, "txfail: frame did not flush "
+	    "(count 0x%02x%02x)\n", hi, lo);
+}
+
 /* make sure the SDPCM state is set up */
 static struct bwfm_sdpcm_state *
 bwfm_sdio_iovar_ensure_state(struct bwfm_sdio_softc *sc)
@@ -2972,6 +3099,7 @@ bwfm_sdio_iovar_ensure_state(struct bwfm_sdio_softc *sc)
 		bwfm_sdpcm_set_event_rx(sc->sc_sdpcm,
 		    bwfm_sdio_event_rx, sc);
 		bwfm_sdpcm_set_rxfail(sc->sc_sdpcm, bwfm_sdio_rxfail, sc);
+		bwfm_sdpcm_set_txfail(sc->sc_sdpcm, bwfm_sdio_txfail, sc);
 		bwfm_sdpcm_set_blocks(sc->sc_sdpcm, bwfm_sdio_f2_blocks, sc);
 	}
 	return (sc->sc_sdpcm);
@@ -3614,8 +3742,21 @@ bwfm_sdio_card_intr(void *arg)
 {
 	struct bwfm_sdio_softc *sc = arg;
 
-	if (!sc->sc_wd_stop && sc->sc_wd_tq != NULL)
+	if (!sc->sc_wd_stop && sc->sc_wd_tq != NULL) {
 		(void)taskqueue_enqueue(sc->sc_wd_tq, &sc->sc_wd_task);
+#ifdef BWFM_SDIOB
+		/*
+		 * sdiob unmasks the card interrupt when this returns, so
+		 * wait here until the task has serviced the chip.  The wait
+		 * is one task run: the task re-arms a callout, not itself.
+		 * sc_wd_tq is this driver's own queue, so sdiob's handler
+		 * thread can't be the thread the task needs.  Detach
+		 * disables the interrupt before it drains and frees the
+		 * queue.
+		 */
+		taskqueue_drain(sc->sc_wd_tq, &sc->sc_wd_task);
+#endif
+	}
 }
 
 /*
@@ -4183,7 +4324,13 @@ static driver_t bwfm_sdio_driver = {
 	sizeof(struct bwfm_sdio_softc),
 };
 
+#ifdef BWFM_SDIOB
+DRIVER_MODULE(bwfm_sdio, sdiob, bwfm_sdio_driver, NULL, NULL);
+MODULE_DEPEND(bwfm_sdio, sdiob, 1, 1, 1);
+#else
 DRIVER_MODULE(bwfm_sdio, sdio, bwfm_sdio_driver, NULL, NULL);
+MODULE_DEPEND(bwfm_sdio, sdio, 1, 1, 1);
+#endif
 MODULE_VERSION(bwfm_sdio, 1);
 /*
  * Depend on the sdio bus driver (sys/dev/mmc/sdio_func.c, version 1),
@@ -4191,7 +4338,6 @@ MODULE_VERSION(bwfm_sdio, 1);
  * private version churn (MMC_VERSION = 5 today).  The sdio bus itself
  * inherits the mmc dep, so we get it transitively.
  */
-MODULE_DEPEND(bwfm_sdio, sdio, 1, 1, 1);
 MODULE_DEPEND(bwfm_sdio, wlan, 1, 1, 1);
 
 /* ------------------------------------------------------------------
@@ -4303,4 +4449,8 @@ static driver_t bwfm_sdio_f2_driver = {
 	sizeof(struct bwfm_sdio_f2_softc),
 };
 
+#ifdef BWFM_SDIOB
+DRIVER_MODULE(bwfm_sdio_f2, sdiob, bwfm_sdio_f2_driver, NULL, NULL);
+#else
 DRIVER_MODULE(bwfm_sdio_f2, sdio, bwfm_sdio_f2_driver, NULL, NULL);
+#endif
