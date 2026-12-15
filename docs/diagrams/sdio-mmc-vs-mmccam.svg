@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" font-family="Helvetica, Arial, sans-serif" font-size="13">
+<rect width="960" height="640" fill="#faf6ee"/>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#47331f"/></marker></defs>
+<style>.b{fill:#fff;stroke:#47331f;stroke-width:1.5}.k{fill:#e9dcc3;stroke:#47331f;stroke-width:1.5}.d{fill:#d7e6d3;stroke:#47331f;stroke-width:1.5}.p{fill:#f3d9c9;stroke:#47331f;stroke-width:1.5}.l{stroke:#47331f;stroke-width:1.5;fill:none;marker-end:url(#a)}.t{fill:#47331f}.s{fill:#47331f;font-size:11px}</style>
+<text x="480" y="28" text-anchor="middle" font-size="18" font-weight="bold" class="t">bwfm_sdio on FreeBSD: the mmc(4) way and the MMCCAM way</text>
+
+<text x="240" y="62" text-anchor="middle" font-size="15" font-weight="bold" class="t">mmc(4), default kernel</text>
+<rect class="d" x="60" y="80" width="360" height="56" rx="6"/><text x="240" y="104" text-anchor="middle" class="t">bwfm_sdio (F1) and bwfm_sdio_f2 (F2)</text><text x="240" y="122" text-anchor="middle" class="s">our driver; sdio_read_byte, sdio_read_multi, sdio_enable_intr</text>
+<rect class="p" x="60" y="170" width="360" height="56" rx="6"/><text x="240" y="194" text-anchor="middle" class="t">sdio bus  (sdio_func.c, our patch 01)</text><text x="240" y="212" text-anchor="middle" class="s">makes one child device per SDIO function</text>
+<rect class="k" x="60" y="260" width="360" height="56" rx="6"/><text x="240" y="284" text-anchor="middle" class="t">mmc bus  (mmc.c, mmcbr, mmcbus_if)</text><text x="240" y="302" text-anchor="middle" class="s">card scan, CMD5 / CMD3 / CMD7, acquire and release bus</text>
+<rect class="k" x="60" y="350" width="360" height="56" rx="6"/><text x="240" y="374" text-anchor="middle" class="t">host controller driver  (sdhci, bcm2835_sdhci)</text><text x="240" y="392" text-anchor="middle" class="s">bus width and clock set here, through mmcbr</text>
+<rect class="b" x="60" y="440" width="360" height="44" rx="6"/><text x="240" y="467" text-anchor="middle" class="t">SDIO card: Broadcom chip, functions 0, 1, 2</text>
+<path class="l" d="M240,136 L240,170"/><path class="l" d="M240,226 L240,260"/><path class="l" d="M240,316 L240,350"/><path class="l" d="M240,406 L240,440"/>
+<text x="60" y="515" class="t" font-weight="bold">Who does what</text>
+<text x="60" y="535" class="s">Bus width, clock, high speed: the driver asks the bridge (bwfm_sdio_bus_speedup).</text>
+<text x="60" y="552" class="s">Block size: the driver writes the FBR block size registers itself.</text>
+<text x="60" y="569" class="s">Block and byte CMD53: the driver builds mmc commands and sends them.</text>
+<text x="60" y="586" class="s">Card interrupt: sdio bus runs the handler; the driver re-arms it.</text>
+<text x="60" y="603" class="s">Card reset: the driver writes the CCCR reset bit and redoes the setup.</text>
+
+<line x1="480" y1="52" x2="480" y2="620" stroke="#47331f" stroke-dasharray="4 4"/>
+
+<text x="720" y="62" text-anchor="middle" font-size="15" font-weight="bold" class="t">MMCCAM kernel (BWFM_SDIOB)</text>
+<rect class="d" x="540" y="80" width="360" height="56" rx="6"/><text x="720" y="104" text-anchor="middle" class="t">bwfm_sdio (F1) and bwfm_sdio_f2 (F2)</text><text x="720" y="122" text-anchor="middle" class="s">same driver; bwfm_sdio_bus.h maps the calls onto sdio_if</text>
+<rect class="p" x="540" y="170" width="360" height="56" rx="6"/><text x="720" y="194" text-anchor="middle" class="t">sdiob(4)  (D62574, with our patches 02, 03)</text><text x="720" y="212" text-anchor="middle" class="s">sdio_if: READ_DIRECT, READ_EXTENDED, REGISTER_IRQ, RESET</text>
+<rect class="k" x="540" y="260" width="360" height="56" rx="6"/><text x="720" y="284" text-anchor="middle" class="t">CAM: xpt, SIM (sdhci_cam)</text><text x="720" y="302" text-anchor="middle" class="s">card scan and every command go through CAM requests</text>
+<rect class="k" x="540" y="350" width="360" height="56" rx="6"/><text x="720" y="374" text-anchor="middle" class="t">host controller driver  (sdhci, our patch 01)</text><text x="720" y="392" text-anchor="middle" class="s">interrupt status enable bits kept while a command runs</text>
+<rect class="b" x="540" y="440" width="360" height="44" rx="6"/><text x="720" y="467" text-anchor="middle" class="t">SDIO card: Broadcom chip, functions 0, 1, 2</text>
+<path class="l" d="M720,136 L720,170"/><path class="l" d="M720,226 L720,260"/><path class="l" d="M720,316 L720,350"/><path class="l" d="M720,406 L720,440"/>
+<text x="540" y="515" class="t" font-weight="bold">Who does what</text>
+<text x="540" y="535" class="s">Bus width, clock: sdiob sets them when it finds the card (patch 02).</text>
+<text x="540" y="552" class="s">Block size: sdiob tracks it, so the driver calls SDIO_SET_BLOCK_SIZE.</text>
+<text x="540" y="569" class="s">CMD53: sdiob picks byte or block mode from the length.</text>
+<text x="540" y="586" class="s">Card interrupt: runs in sdiob's task; it unmasks when the handler returns.</text>
+<text x="540" y="603" class="s">Card reset: SDIO_RESET resets and brings the card back (patch 03).</text>
+</svg>

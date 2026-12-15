@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 700" font-family="Helvetica, Arial, sans-serif" font-size="13">
+<rect width="960" height="700" fill="#faf6ee"/>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#47331f"/></marker></defs>
+<style>.b{fill:#fff;stroke:#47331f;stroke-width:1.5}.k{fill:#e9dcc3;stroke:#47331f;stroke-width:1.5}.p{fill:#f3d9c9;stroke:#47331f;stroke-width:1.5}.l{stroke:#47331f;stroke-width:1.5;fill:none;marker-end:url(#a)}.t{fill:#47331f}.s{fill:#47331f;font-size:11px}</style>
+<text x="480" y="28" text-anchor="middle" font-size="18" font-weight="bold" class="t">What the SDIO specification expects (Part E1, version 3.00)</text>
+
+<text x="240" y="60" text-anchor="middle" font-size="15" font-weight="bold" class="t">Bring up, in order</text>
+<rect class="k" x="60" y="76" width="360" height="46" rx="6"/><text x="240" y="96" text-anchor="middle" class="t">1. CMD5: ask for the I/O operating condition</text><text x="240" y="113" text-anchor="middle" class="s">repeat until the card is ready; learn the function count</text>
+<rect class="k" x="60" y="142" width="360" height="46" rx="6"/><text x="240" y="162" text-anchor="middle" class="t">2. CMD3, then CMD7</text><text x="240" y="179" text-anchor="middle" class="s">card publishes its address, host selects the card</text>
+<rect class="k" x="60" y="208" width="360" height="46" rx="6"/><text x="240" y="228" text-anchor="middle" class="t">3. Read the CCCR and the CIS</text><text x="240" y="245" text-anchor="middle" class="s">revision, capabilities, manufacturer and device id</text>
+<rect class="k" x="60" y="274" width="360" height="46" rx="6"/><text x="240" y="294" text-anchor="middle" class="t">4. Bus width and speed</text><text x="240" y="311" text-anchor="middle" class="s">bus interface control 0x07, high speed select 0x13</text>
+<rect class="k" x="60" y="340" width="360" height="46" rx="6"/><text x="240" y="360" text-anchor="middle" class="t">5. Block size per function</text><text x="240" y="377" text-anchor="middle" class="s">FBR n at n * 0x100, block size at +0x10 and +0x11</text>
+<rect class="k" x="60" y="406" width="360" height="46" rx="6"/><text x="240" y="426" text-anchor="middle" class="t">6. Enable the function, wait for ready</text><text x="240" y="443" text-anchor="middle" class="s">I/O enable 0x02, then poll I/O ready 0x03</text>
+<rect class="k" x="60" y="472" width="360" height="46" rx="6"/><text x="240" y="492" text-anchor="middle" class="t">7. Enable interrupts</text><text x="240" y="509" text-anchor="middle" class="s">interrupt enable 0x04: master bit plus one bit per function</text>
+<rect class="b" x="60" y="538" width="360" height="46" rx="6"/><text x="240" y="558" text-anchor="middle" class="t">8. Traffic: CMD52 and CMD53</text><text x="240" y="575" text-anchor="middle" class="s">one byte, or many bytes in byte or block mode</text>
+<path class="l" d="M240,122 L240,142"/><path class="l" d="M240,188 L240,208"/><path class="l" d="M240,254 L240,274"/><path class="l" d="M240,320 L240,340"/><path class="l" d="M240,386 L240,406"/><path class="l" d="M240,452 L240,472"/><path class="l" d="M240,518 L240,538"/>
+
+<line x1="480" y1="50" x2="480" y2="680" stroke="#47331f" stroke-dasharray="4 4"/>
+
+<text x="720" y="60" text-anchor="middle" font-size="15" font-weight="bold" class="t">Rules while it runs</text>
+<rect class="p" x="540" y="76" width="360" height="104" rx="6"/>
+<text x="720" y="96" text-anchor="middle" class="t" font-weight="bold">CMD53 transfers</text>
+<text x="556" y="116" class="s">Fixed address: the same register, used for a FIFO.</text>
+<text x="556" y="132" class="s">Incrementing address: a run of registers.</text>
+<text x="556" y="148" class="s">Block mode needs the block size set first (step 5).</text>
+<text x="556" y="164" class="s">A block count of 0 means an open ended transfer.</text>
+<rect class="p" x="540" y="196" width="360" height="104" rx="6"/>
+<text x="720" y="216" text-anchor="middle" class="t" font-weight="bold">Card interrupt</text>
+<text x="556" y="236" class="s">The card pulls DAT1 low until the function is serviced.</text>
+<text x="556" y="252" class="s">Host reads interrupt pending 0x05, services the function.</text>
+<text x="556" y="268" class="s">The function clears its own cause; the host cannot.</text>
+<text x="556" y="284" class="s">Host must not unmask before that, or it fires again.</text>
+<rect class="p" x="540" y="316" width="360" height="104" rx="6"/>
+<text x="720" y="336" text-anchor="middle" class="t" font-weight="bold">A transfer fails part way</text>
+<text x="556" y="356" class="s">The card stays in its transfer state, waiting for data.</text>
+<text x="556" y="372" class="s">Every later command then times out.</text>
+<text x="556" y="388" class="s">Way out: write the function number to I/O abort 0x06.</text>
+<text x="556" y="404" class="s">The chip's own state is a separate step (driver side).</text>
+<rect class="p" x="540" y="436" width="360" height="84" rx="6"/>
+<text x="720" y="456" text-anchor="middle" class="t" font-weight="bold">Reset</text>
+<text x="556" y="476" class="s">Write the reset bit in I/O abort 0x06.</text>
+<text x="556" y="492" class="s">The card forgets bus width, enables, block sizes and</text>
+<text x="556" y="508" class="s">interrupt enables: steps 4 to 7 are done again.</text>
+<rect class="b" x="540" y="536" width="360" height="48" rx="6"/>
+<text x="720" y="556" text-anchor="middle" class="t" font-weight="bold">Function 0 is the common area</text>
+<text x="720" y="573" text-anchor="middle" class="s">CCCR and FBRs are in function 0; each function has its own space.</text>
+<text x="60" y="625" class="s">Register numbers are the CCCR offsets from the specification.</text><text x="60" y="642" class="s">The bwfm driver follows these steps; the bus layer does some of them</text><text x="60" y="659" class="s">(see the other diagram).</text>
+</svg>

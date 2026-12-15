@@ -53,7 +53,8 @@ can be shipped.
   [COMPATIBILITY.md](COMPATIBILITY.md) lists what each bus needs and
   which patches go with 802.11w and WPA3.
   On a kernel built with MMCCAM, `bwfm_sdio` attaches under `sdiob(4)`
-  instead.
+  instead. The diagrams in `docs/diagrams/` show the two SDIO stacks
+  side by side and what the SDIO specification expects.
 - The net80211 cipher modules. The firmware does the encryption, but
   net80211 still needs `wlan_ccmp` (and `wlan_tkip` for TKIP group keys)
   loaded before keys can be installed, so load them first.
