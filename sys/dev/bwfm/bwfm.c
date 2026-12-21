@@ -3,20 +3,15 @@
  *
  * Copyright (c) 2026 Kyle Crenshaw <b1nc0d3x@gmail.com>
  *
- * Broadcom FullMAC (bwfm) bus-agnostic core.
+ * Broadcom FullMAC (bwfm) bus-independent core.
  *
- * This module is the layer above the transport (USB, SDIO, PCIe).  It
- * owns the chip-info dispatch table, the BCDC dcmd / iovar request
- * machinery, and the net80211 attachment (ieee80211_ifattach,
- * vap_create, scans, joins and key install).  Bus transports call into here
- * via bwfm_attach() and the bus_ops vtable; we call back through
- * sc->sc_bus_ops to push BCDC frames out to the chip.
+ * Sits above the USB, SDIO and PCIe transports.  Holds the chip table,
+ * the BCDC dcmd and iovar requests, and the net80211 attachment (vaps,
+ * scans, joins, keys).  Transports call bwfm_attach() and are reached
+ * back through sc->sc_bus_ops.
  *
- * Design reference: OpenBSD sys/dev/ic/bwfm.c rev 1.113.  No source
- * lines are carried over; the protocol-level structure mirrors Patrick Wildt's
- * 2016-2017 work but the FreeBSD-native shape (taskqueue(9),
- * mtx + sx locks, ieee80211vap clone tracking, firmware(9) loader,
- * malloc(9) M_BWFM region) is original.
+ * Modelled on OpenBSD sys/dev/ic/bwfm.c rev 1.113 by Patrick Wildt;
+ * no code is copied.
  */
 
 #include <sys/param.h>
@@ -57,14 +52,10 @@
 MALLOC_DEFINE(M_BWFM, "bwfm", "Broadcom FullMAC scratch");
 
 /*
- * Cached chanspec from the last ESCAN_RESULT for a given BSSID:
- * lets the join path send the chip's preferred wire-format
- * chanspec (40MHz / VHT etc.) rather than our minimal 20MHz
- * recomputation that misses the AP's actual bandwidth.  One entry per
- * device: chanspecs are in the firmware's own encoding (D11N or
- * D11AC), so one chip's value is wrong for another.  A BCM43236 (D11N)
- * handed a BCM43455's D11AC chanspec for the same AP fails the join
- * with BCME_BADCHAN.
+ * Chanspec from the last ESCAN_RESULT for a BSSID, so a join sends the AP's
+ * real width.  Kept per device: D11N and D11AC chips encode chanspecs
+ * differently, and a BCM43236 given a D11AC value fails the join with
+ * BCME_BADCHAN.
  */
 static void
 bwfm_cache_bssid_chanspec(struct bwfm_softc *sc, const uint8_t bssid[6],
@@ -94,17 +85,10 @@ bwfm_lookup_bssid_chanspec(struct bwfm_softc *sc, const uint8_t bssid[6])
 }
 
 /*
- * Acquire sc_join_busy with stale-timeout recovery.  If a prior join
- * dispatch wedged (chip silently never emitted LINK/SET_SSID/DISASSOC),
- * sc_join_busy stays set forever and blocks every subsequent attempt.
- *
- * Caller pattern: `if (bwfm_join_busy_acquire(sc, "open")) return EAGAIN;`
- * Returns 0 on success (busy now claimed) or 1 if another join is
- * legitimately in flight (less than BWFM_JOIN_BUSY_TIMEOUT_S old).
- *
- * 15 s is our own choice.  Linux brcmfmac has no driver-side join timeout
- * (cfg80211's SME owns it); its BRCMF_VIF_EVENT_TIMEOUT is 1.5 s and only
- * covers virtual-interface add/delete events.
+ * Claim sc_join_busy, taking it over when the holder is older than
+ * BWFM_JOIN_BUSY_TIMEOUT_S (a join whose LINK, SET_SSID or DISASSOC event never
+ * came).  Returns 0 when claimed, 1 if another join is in flight.  The 15 s
+ * limit is local; Linux brcmfmac leaves join timeouts to cfg80211.
  */
 #define	BWFM_JOIN_BUSY_TIMEOUT_S	15
 
@@ -133,10 +117,8 @@ bwfm_join_busy_acquire(struct bwfm_softc *sc, const char *who)
 }
 
 /*
- * Chip dispatch table.  Lookup is keyed on (chip silicon ID, chiprev)
- * returned by DL_GETVER.  fwname is the firmware(9) name (no .bin
- * suffix; firmware(9) handles resolution).  Adding a row makes a new
- * chip recognized across all transports.
+ * Chip table, keyed on chip ID and chiprev from DL_GETVER.  fwname is the
+ * firmware(9) name without .bin.
  */
 const struct bwfm_chip_info bwfm_chip_table[] = {
 	{ 0xa887, 0,  0xff, "brcmfmac43143",  "BCM43143",        true  },
@@ -164,17 +146,9 @@ bwfm_chip_lookup(uint32_t chip, uint32_t chiprev)
 }
 
 /*
- * Pack a BCDC dcmd request into a host buffer for bs_txctl.  Returns
- * the number of bytes written.  The layout is:
- *
- *     +-----------+----- 16 bytes ------+
- *     |  cmd (LE) | len | flags | status |
- *     +-----------+--------------------+
- *     |  payload (payload_len bytes)   |
- *     +--------------------------------+
- *
- * reqid is packed into the high 16 bits of flags so the rxctl side
- * can demultiplex replies vs. unrelated events.
+ * Pack a BCDC dcmd request for bs_txctl and return its length.  Header (16
+ * bytes, LE): cmd, len, flags, status; then the payload.  reqid sits in the
+ * high 16 bits of flags to match the reply.
  */
 size_t
 bwfm_proto_bcdc_pack(uint16_t reqid, uint32_t cmd, uint32_t flags,
@@ -224,14 +198,9 @@ bwfm_ctl_wait(struct bwfm_softc *sc, struct bwfm_ctl_req *req)
 }
 
 /*
- * Issue a BCDC GET dcmd and wait for the matching reply.  The reply
- * payload (after the 16-byte BCDC header the firmware echoes) is
- * copied into buf; *lenp updates to the actual length.  Returns 0 on
- * success or an errno on failure.
- *
- * The reply demultiplex happens in the bus transport: it parses
- * incoming control packets, looks them up by reqid in sc_ctl_pending,
- * and copies the payload into the matching req's reply_buf.
+ * Send a BCDC GET dcmd and wait for the reply.  The payload after the 16-byte
+ * BCDC header is copied to buf and *lenp set to its length.  bwfm_rxctl matches
+ * replies to requests by reqid.
  */
 int
 bwfm_dcmd_get(struct bwfm_softc *sc, uint32_t cmd, void *buf, size_t *lenp)
@@ -244,13 +213,7 @@ bwfm_dcmd_get(struct bwfm_softc *sc, uint32_t cmd, void *buf, size_t *lenp)
 	size_t want;
 	int error;
 
-	/*
-	 * Transports that own their own command protocol (PCIe MSGBUF
-	 * for the BCM4360 / BCM43602 / BCM4366 family) install a
-	 * bs_dcmd_get hook on the bus_ops vtable and bypass the
-	 * BCDC + sc_ctl_pending machinery below.  USB leaves the slot
-	 * NULL and uses the in-core BCDC path.
-	 */
+	/* MSGBUF transports (PCIe) provide bs_dcmd_get and skip BCDC. */
 	if (sc->sc_bus_ops == NULL)	/* detached */
 		return (ENXIO);
 	if (sc->sc_bus_ops->bs_dcmd_get != NULL)
@@ -297,11 +260,8 @@ bwfm_dcmd_get(struct bwfm_softc *sc, uint32_t cmd, void *buf, size_t *lenp)
 		goto out;
 
 	/*
-	 * Wait for the rxctl path to mark req.done.  Timeout is generous
-	 * (2 seconds) since dcmd round-trips on USB are usually < 50 ms
-	 * but can stall during firmware boot.  Detach wakes every entry
-	 * on sc_ctl_pending so a dying transport breaks the sleep
-	 * immediately rather than running out the 2 s timeout.
+	 * Detach wakes every waiter on sc_ctl_pending, so the 2 s timeout only
+	 * covers a stalled firmware.  Replies normally take under 50 ms on USB.
 	 */
 	mtx_lock(&sc->sc_ctl_mtx);
 	bwfm_ctl_wait(sc, &req);
@@ -344,7 +304,7 @@ bwfm_dcmd_set(struct bwfm_softc *sc, uint32_t cmd, const void *buf, size_t len)
 	size_t framelen;
 	int error;
 
-	/* See banner on bwfm_dcmd_get for the rationale. */
+	/* See bwfm_dcmd_get. */
 	if (sc->sc_bus_ops == NULL)	/* detached */
 		return (ENXIO);
 	if (sc->sc_bus_ops->bs_dcmd_set != NULL)
@@ -392,11 +352,7 @@ bwfm_dcmd_set(struct bwfm_softc *sc, uint32_t cmd, const void *buf, size_t len)
 	if (!req.done)
 		error = BWFM_DYING(sc) ? ENXIO : ETIMEDOUT;
 	else if (req.reply_flags & BWFM_BCDC_DCMD_ERROR) {
-		/*
-		 * Expose the firmware BCME_* code so join
-		 * failures (rc=EIO from callers) point at the real cause
-		 * (e.g. BCME_UNSUPPORTED, BCME_BADARG, BCME_NOTFOUND).
-		 */
+		/* Log the firmware BCME_* code; callers only see EIO. */
 		device_printf(sc->sc_dev, "dcmd_set cmd=%u len=%zu BCME=%d\n",
 		    cmd, len, req.reply_status);
 		error = EIO;
@@ -418,9 +374,8 @@ out:
 }
 
 /*
- * IOVAR get/set are convenience wrappers around dcmd GET_VAR /
- * SET_VAR (262 / 263).  Payload layout is NUL-terminated iovar name
- * followed by the value.
+ * iovar get/set: GET_VAR/SET_VAR (262/263) with a NUL-terminated name followed
+ * by the value.
  */
 int
 bwfm_iovar_get(struct bwfm_softc *sc, const char *name, void *buf, size_t *lenp)
@@ -433,11 +388,8 @@ bwfm_iovar_get(struct bwfm_softc *sc, const char *name, void *buf, size_t *lenp)
 		return (EINVAL);
 
 	/*
-	 * MSGBUF chips have no chip-side iovar string table; the
-	 * transport translates `name` to a numeric ID against its own
-	 * fwil-style table.  ENOENT means "name not in my table" and
-	 * lets us fall through to the BCDC dcmd-shaped path below
-	 * (still useful for iovars we haven't catalogued numerically).
+	 * MSGBUF transports map the name to a numeric ID.  ENOENT means the
+	 * name is not in their table; fall back to the BCDC form.
 	 */
 	if (sc->sc_bus_ops == NULL)	/* detached */
 		return (ENXIO);
@@ -478,7 +430,7 @@ bwfm_iovar_set(struct bwfm_softc *sc, const char *name, const void *buf,
 	if (name == NULL)
 		return (EINVAL);
 
-	/* See banner on bwfm_iovar_get for the fallback rationale. */
+	/* See bwfm_iovar_get. */
 	if (sc->sc_bus_ops == NULL)	/* detached */
 		return (ENXIO);
 	if (sc->sc_bus_ops->bs_iovar_set != NULL) {
@@ -502,11 +454,9 @@ bwfm_iovar_set(struct bwfm_softc *sc, const char *name, const void *buf,
 }
 
 /*
- * Variant of bwfm_iovar_get that lets the caller append `plen` bytes
- * of params after the iovar name, then fetches up to `*lenp` bytes of
- * reply.  Used by sta_info (and any other iovar that wants
- * input params): the chip's iovar dispatcher only forwards bytes
- * AFTER the name into the handler's params buffer.
+ * Like bwfm_iovar_get, with plen bytes of parameters after the name.  The
+ * firmware passes only the bytes after the name to the iovar handler.  Used by
+ * sta_info.
  */
 int
 bwfm_iovar_get_with_params(struct bwfm_softc *sc, const char *name,
@@ -543,11 +493,9 @@ bwfm_iovar_get_with_params(struct bwfm_softc *sc, const char *name,
 }
 
 /*
- * RXCTL dispatch.  Called by the transport when a BCDC control reply
- * arrives.  Strips the dcmd header, matches reqid, copies payload to
- * the waiting request and wakes the caller.  Replies that do not
- * match an outstanding reqid are silently dropped (they're typically
- * events the transport is routing through the wrong path).
+ * BCDC control reply from the transport: strip the dcmd header, match reqid,
+ * copy the payload to the waiting request and wake it.  Unmatched replies are
+ * dropped.
  */
 /*
  * Returns true when the reply matched a waiting request, so a
@@ -571,11 +519,7 @@ bwfm_rxctl(struct bwfm_softc *sc, const void *buf, size_t len)
 	reqid = (flags >> BWFM_BCDC_DCMD_ID_SHIFT) & BWFM_BCDC_DCMD_ID_MASK;
 	payload_len = len - sizeof(hdr);
 
-	/*
-	 * reqid 0 is reserved for async events (firmware emits them with
-	 * id 0 in this slot).  Refusing to match it keeps our first dcmd
-	 * (id 1) from ever colliding with an event that races in at boot.
-	 */
+	/* The firmware puts reqid 0 in async events; never match it. */
 	if (reqid == 0)
 		return (false);
 
@@ -602,10 +546,8 @@ bwfm_rxctl(struct bwfm_softc *sc, const void *buf, size_t len)
 }
 
 /*
- * Describe one firmware bss_info as a FullMAC framework BSS (for scan
- * results and roams), keeping the BSSID's chanspec for the join path.
- * The framework builds net80211's entry from the IE blob; only the
- * Broadcom decoding happens here.  bb points into bss.
+ * Turn one firmware bss_info into a FullMAC framework BSS (scan results and
+ * roams) and save its chanspec for the join.  bb points into bss.
  */
 static int
 bwfm_bss_to_fmac(struct bwfm_softc *sc, const struct bwfm_bss_info *bss,
@@ -659,8 +601,7 @@ bwfm_add_scan_result(struct bwfm_softc *sc,
 }
 
 /*
- * Walk the bss_info entries in an ESCAN_RESULT PARTIAL event and feed
- * each as a synthesised beacon to net80211's scan cache.
+ * Feed each bss_info of an ESCAN_RESULT PARTIAL event to net80211's scan cache.
  */
 static void
 bwfm_parse_escan_partial(struct bwfm_softc *sc, const uint8_t *p, size_t len,
@@ -677,10 +618,7 @@ bwfm_parse_escan_partial(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		return;
 	res = (const struct bwfm_escan_results *)(p + pos);
 	/*
-	 * bss_count is uint16_t on the wire (see bwfm_escan_results in
-	 * bwfmreg.h).  A 32-bit read would pick up the first 2 bytes of
-	 * the bss_info that follows, and the resulting huge count would
-	 * walk the loop through arbitrary kernel memory.
+	 * bss_count is 16 bits on the wire (bwfm_escan_results in bwfmreg.h).
 	 */
 	bss_count = le16toh(res->bss_count);
 	cursor = p + pos + sizeof(*res);
@@ -727,27 +665,19 @@ bwfm_sta_joining(struct ieee80211com *ic)
 	return (joining);
 }
 /*
- * Handle one decoded BWFM firmware event.  Called from bwfm_rx_frame
- * after the BCDC + Ethernet + BWFM headers have been peeled.  Each
- * event_type runs a tiny state machine over net80211: most fast
- * transitions belong here because the firmware has already done the
- * mgmt-frame work for us.
- *
- * Caller must NOT be holding the transport sc_mtx; this code reaches
- * into ieee80211_new_state / ieee80211_scan_done which can re-enter
- * the driver.
+ * Handle one firmware event, after the BCDC, Ethernet and BWFM headers are
+ * stripped.  Called without the transport sc_mtx: the net80211 calls made here
+ * can re-enter the driver.
  */
 static bool	bwfm_handle_ap_event(struct bwfm_softc *,
 		    const struct bwfm_event_msg *, uint32_t, uint32_t,
 		    const uint8_t *, size_t);
 
 /*
- * External SAE events: the firmware wants SAE run with an access point
- * (EXT_AUTH_REQ), or passes up one of the access point's Authentication
- * frames (EXT_AUTH_FRAME_RX).  Linux rebuilds the frame's header, as
- * brcmf_notify_auth_frame_rx does, since the firmware's copy of it
- * cannot be trusted; we do the same with the access point as sender and
- * BSSID.
+ * External SAE events: EXT_AUTH_REQ asks the host to run SAE, EXT_AUTH_FRAME_RX
+ * passes up an Authentication frame from the AP.  The firmware's frame header
+ * is not reliable, so rebuild it with the AP as sender and BSSID, as Linux
+ * brcmf_notify_auth_frame_rx does.
  */
 static void
 bwfm_handle_sae_event(struct bwfm_softc *sc, const struct bwfm_event_msg *emsg,
@@ -864,10 +794,9 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 	}
 	if (evtype == BWFM_E_ROAM) {
 		/*
-		 * The firmware roamed on its own, as Linux brcmfmac's
-		 * brcmf_notify_roaming_status handles BRCMF_E_ROAM: read the
-		 * new BSS back and move net80211 onto it, from a task since
-		 * that needs a firmware command.
+		 * The firmware roamed by itself (Linux
+		 * brcmf_notify_roaming_status).  Read the new BSS from a task,
+		 * since that needs a firmware command.
 		 */
 		/* a weak link makes the firmware report every failed search */
 		if (status == BWFM_E_STATUS_SUCCESS ||
@@ -883,11 +812,8 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 	if (evtype == BWFM_E_TYPE_ESCAN_RESULT &&
 	    status != BWFM_E_STATUS_PARTIAL) {
 		/*
-		 * Terminator ESCAN_RESULT: status is SUCCESS, ABORT,
-		 * or one of the failure codes.  Clear the in-flight
-		 * guard so the next cmd_scan can proceed (matches
-		 * Linux brcmf_notify_escan_complete clearing
-		 * BRCMF_SCAN_STATUS_BUSY).
+		 * Final ESCAN_RESULT (any status but PARTIAL): clear the scan
+		 * guard, as Linux brcmf_notify_escan_complete does.
 		 */
 		BWFM_DPRINTF(sc, BWFM_DEBUG_SCAN,
 		    "scan complete (status=%u)\n", status);
@@ -903,7 +829,7 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		device_printf(sc->sc_dev, "LINK %s status=%u\n",
 		    (eflags & BWFM_E_FLAG_LINK_UP) ? "up" : "down", status);
 		atomic_store_bool(&sc->sc_link_up, (eflags & BWFM_E_FLAG_LINK_UP) != 0);
-		BWFM_BUSY_CLEAR(&sc->sc_join_busy);	/* terminator: either success or fail */
+		BWFM_BUSY_CLEAR(&sc->sc_join_busy);	/* final result, success or failure */
 		if (BWFM_IC_UP(sc)) {
 			(void)taskqueue_enqueue(taskqueue_thread,
 			    &sc->sc_link_task);
@@ -912,12 +838,9 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 	}
 	if (evtype == BWFM_E_TYPE_SET_SSID) {
 		/*
-		 * Per Linux brcmf_is_linkup (cfg80211.c:6040), E_SET_SSID
-		 * status=SUCCESS is the PRIMARY linkup trigger for our
-		 * host-EAPOL path (FWSUP_NONE).  E_LINK with LINK_UP flag
-		 * may fire much later or not at all on some fw.  Process
-		 * this as the linkup signal too: belt + braces with the
-		 * existing E_LINK handler above.
+		 * SET_SSID success is the link-up signal on the host-EAPOL path
+		 * (Linux brcmf_is_linkup); LINK may come late or never on some
+		 * firmware.
 		 */
 		device_printf(sc->sc_dev, "SET_SSID status=%u%s\n", status,
 		    status == BWFM_E_STATUS_SUCCESS ?
@@ -933,11 +856,10 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 			/* connect failure (NO_NETWORKS, timeout, etc.) */
 			BWFM_BUSY_CLEAR(&sc->sc_join_busy);
 			/*
-			 * Tell wpa_supplicant, which otherwise waits out its
-			 * own ten-second timeout before trying again, as
-			 * Linux does with cfg80211_connect_done.  For SAE it
-			 * also drops the PMKSA it tried, so a stale one
-			 * costs one attempt.
+			 * Tell wpa_supplicant now, as Linux does with
+			 * cfg80211_connect_done, so it does not wait out its 10
+			 * s timeout.  For SAE this also drops the PMKSA it
+			 * tried.
 			 */
 			if (BWFM_IC_UP(sc))
 				ieee80211_fmac_assoc_reject(ic,
@@ -951,26 +873,11 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		    evtype == BWFM_E_TYPE_AUTH ? "AUTH" : "ASSOC",
 		    status, be32toh(emsg->reason));
 		/*
-		 * On ASSOC success, dispatch post-assoc handshake taskqueue.
-		 * Linux brcmfmac issues these GETs (assoc_info, assoc_req_ies,
-		 * assoc_resp_ies, wme_ac_sta via brcmf_get_assoc_ies, then
-		 * GET_BSS_INFO via brcmf_update_bss_info) from
-		 * brcmf_bss_connect_done on the SET_SSID-success linkup; we
-		 * issue them earlier, on E_ASSOC.  Chip may tear down LINK if
-		 * host doesn't interact within a window: keep chip happy.
-		 *
-		 * Also treat E_TYPE_ASSOC SUCCESS as the linkup trigger:
-		 * BCM43455 fw 7.45.x never emits E_TYPE_LINK (16) nor
-		 * E_TYPE_SET_SSID (0) on the host-EAPOL path until AFTER
-		 * 4-way completes.  If we wait for those, wpa_supplicant
-		 * stalls at ASSOCIATING (no RTM_IEEE80211_ASSOC on
-		 * PF_ROUTE) and never drives the 4-way in response to the
-		 * EAPOL M1 we already forwarded to wlan0 via
-		 * ieee80211_fmac_rx.  Linux reports the connection
-		 * (cfg80211_connect_done) on E_SET_SSID success; this fw does
-		 * not send that before the 4-way, so we use E_ASSOC instead.
-		 * Walk vap AUTH/ASSOC -> RUN via the framework's
-		 * fast-forward (link_task -> ieee80211_fmac_link_up).
+		 * On ASSOC success, read the association info (Linux does this
+		 * on the SET_SSID link-up) and take it as link-up.  BCM43455 fw
+		 * 7.45.x sends neither LINK nor SET_SSID before the 4-way on
+		 * the host-EAPOL path, so waiting for them leaves
+		 * wpa_supplicant stuck in ASSOCIATING.
 		 */
 		if (evtype == BWFM_E_TYPE_ASSOC &&
 		    status == BWFM_E_STATUS_SUCCESS && BWFM_IC_UP(sc)) {
@@ -984,18 +891,17 @@ bwfm_handle_event(struct bwfm_softc *sc, const uint8_t *p, size_t len,
 		return;
 	}
 	/*
-	 * The access point deauthenticating or disassociating us (the *_IND
-	 * events) ends the link too, as in Linux brcmf_is_linkdown.  Left
-	 * alone, the firmware rejoins by itself while the host still
-	 * thinks it is connected, and with external SAE that rejoin waits
-	 * forever on a supplicant that never saw the link drop.
+	 * Deauth or disassoc from the AP (*_IND) ends the link too, as in Linux
+	 * brcmf_is_linkdown.  Otherwise the firmware rejoins by itself while
+	 * the host thinks it is connected, and an external SAE rejoin waits
+	 * forever.
 	 */
 	if (evtype == BWFM_E_TYPE_DISASSOC || evtype == BWFM_E_DEAUTH ||
 	    evtype == BWFM_E_DEAUTH_IND || evtype == BWFM_E_DISASSOC_IND) {
 		device_printf(sc->sc_dev,
 		    "DISASSOC (event %u) reason=%u\n", evtype,
 		    be32toh(emsg->reason));
-		/* our own leave, sent before the join now under way */
+		/* the driver's own leave, sent before the join now under way */
 		if (evtype == BWFM_E_TYPE_DISASSOC && sc->sc_join_seen &&
 		    atomic_load_int(&sc->sc_leave_seq) ==
 		    sc->sc_join_leave_seq) {
@@ -1157,17 +1063,11 @@ bwfm_is_event_frame(const uint8_t *p, size_t len)
 }
 
 /*
- * RX data path.  Transport supplies an mbuf with the BCDC bulk-IN
- * header at the head.  We strip the BCDC header, demultiplex BWFM
- * event frames (ethertype 0x886c) from real 802.3 data, and either
- * dispatch the event or hand the frame to net80211 via
- * ieee80211_input_all.
- *
- * events_ok is false when the transport received the frame on a data
- * channel.  A station on the air can send a 0x886c frame, and the
- * firmware passes it up as data; taking it for an event would let
- * the station drive the driver (CVE-2019-9503).  SDIO has a separate
- * event channel and passes false for data; USB has only the one pipe.
+ * Receive path.  Strip the BCDC header, split BWFM events (ethertype 0x886c)
+ * from data, and dispatch the event or pass the frame to net80211.  events_ok
+ * is false for frames from a data channel: a remote station can send a 0x886c
+ * frame, and taking it as an event would let it drive the driver
+ * (CVE-2019-9503).  SDIO has a separate event channel; USB has one pipe.
  */
 static void	bwfm_rx_frame_body(struct bwfm_softc *, struct mbuf *, bool);
 
@@ -1215,11 +1115,7 @@ bwfm_rx_frame_body(struct bwfm_softc *sc, struct mbuf *m, bool events_ok)
 	}
 	m_adj(m, offset);
 
-	/*
-	 * Need a contiguous mbuf head over the Ethernet header to read
-	 * the ethertype.  The bus drivers always hand us a freshly
-	 * allocated single-cluster mbuf, but be defensive.
-	 */
+	/* The ethertype must be contiguous in the first mbuf. */
 	if (m->m_pkthdr.len < 14) {
 		m_freem(m);
 		return;
@@ -1235,9 +1131,8 @@ bwfm_rx_frame_body(struct bwfm_softc *sc, struct mbuf *m, bool events_ok)
 
 	if (ethertype != BWFM_ETHERTYPE_BWFM) {
 		/*
-		 * The firmware hands up decrypted 802.3 frames, EAPOL among
-		 * them while the host runs the supplicant (sup_wpa=0); the
-		 * framework delivers both to the vap.
+		 * The firmware passes up decrypted 802.3 frames, EAPOL included
+		 * when the host runs the supplicant (sup_wpa=0).
 		 */
 		if (!BWFM_IC_UP(sc)) {
 			m_freem(m);
@@ -1276,11 +1171,9 @@ bwfm_rx_frame_body(struct bwfm_softc *sc, struct mbuf *m, bool events_ok)
 }
 
 /*
- * Push a WPA2 PMK / passphrase down to the firmware so its 4-way
- * handshake runs without host involvement.  Pulls the staged secret
- * from the softc: raw 32-byte PMK preferred if both are set.
- * Tries BWFM_C_SET_WSEC_PMK opcode 268 (legacy / 2011 firmware) first
- * and falls back to the SET_VAR "wsec_pmk" iovar.
+ * Give the firmware the staged PMK or passphrase (raw PMK preferred) so it runs
+ * the 4-way itself.  Tries BWFM_C_SET_WSEC_PMK (268) first, then the "wsec_pmk"
+ * iovar.
  */
 /* Copy out the PMK under sc_key_mtx; false if none is set. */
 static bool
@@ -1310,13 +1203,8 @@ bwfm_install_pmk(struct bwfm_softc *sc)
 	wp.flags = 0;
 
 	/*
-	 * Linux brcmfmac drives this exclusively via BWFM_C_SET_WSEC_PMK
-	 * opcode 268, never the "wsec_pmk" iovar.  For the 2011 firmware
-	 * the iovar string is not in the dispatcher at all (confirmed by
-	 * scanning the blob's string table), so the opcode is the only
-	 * working path here.  Try the opcode first; keep the iovar
-	 * fallback for completeness so newer firmware that exposes it as
-	 * a named iovar also works.
+	 * Linux uses only opcode 268, and the 2011 firmware has no "wsec_pmk"
+	 * iovar.  The iovar fallback is for newer firmware.
 	 */
 	error_op = bwfm_dcmd_set(sc, BWFM_C_SET_WSEC_PMK, &wp, sizeof(wp));
 	error_iovar = 0;
@@ -1333,17 +1221,11 @@ bwfm_install_pmk(struct bwfm_softc *sc)
 }
 
 /*
- * Program WPA2-PSK security and dispatch SET_SSID with the given
- * BSSID + SSID, from net80211's newstate hook (passing vap->iv_bss
- * bits).
- *
- * Our own order: DOWN -> infra / auth / wsec / wpa_auth / sup_wpa /
- * wsec_pmk -> UP -> join.  (OpenBSD bwfm sets wpaie / wpa_auth / wsec /
- * auth / mfp with no DOWN/UP and leaves the 4-way to the host.)  The 2011
- * firmware rejects wsec_pmk with -23 (BCME_UNSUPPORTED) unless the data
- * plane is DOWN.  A wsec_pmk failure is non-fatal here so the join can
- * still proceed if the chip's supplicant already holds the credentials
- * from an earlier join.
+ * Set up WPA2-PSK and join BSSID/SSID; used by newstate and the join sysctl.
+ * Order: DOWN, infra, auth, wsec, wpa_auth, sup_wpa, wsec_pmk, UP, join.  The
+ * 2011 firmware refuses wsec_pmk with BCME_UNSUPPORTED unless the WLC is down.
+ * A wsec_pmk failure is not fatal: the chip may hold the credentials from an
+ * earlier join.
  */
 static int
 bwfm_join_wpa2_raw(struct bwfm_softc *sc, const uint8_t bssid[6],
@@ -1381,14 +1263,10 @@ bwfm_join_wpa2_raw(struct bwfm_softc *sc, const uint8_t bssid[6],
 		goto fail;
 
 	/*
-	 * Enable the in-firmware supplicant, after wsec/wpa_auth are set.
-	 * Required by BCM43455 fw 7.45.x: without sup_wpa=1 the chip
-	 * rejects the wsec_pmk install with BCME_BADARG (-2) and the 4-way
-	 * handshake never runs.  Linux brcmfmac sets this before
-	 * brcmf_set_pmk for FWSUP_PSK, at connect time rather than at
-	 * bringup.  Do NOT gate this on bwfm_probe_wpa_sup(): the bringup
-	 * probe can reject sup_wpa before the security mode is configured.
-	 * A failure is logged so it surfaces, but the join carries on.
+	 * Enable the firmware supplicant once wsec and wpa_auth are set;
+	 * BCM43455 fw 7.45.x refuses wsec_pmk with BCME_BADARG without it.  Not
+	 * gated on bwfm_probe_wpa_sup(): the attach probe can fail before
+	 * security is set.  A failure is logged and the join goes on.
 	 */
 	{
 		v = htole32(1);
@@ -1434,10 +1312,9 @@ bwfm_join_wpa2_raw(struct bwfm_softc *sc, const uint8_t bssid[6],
 	}
 
 	/*
-	 * Dispatch via the "join" iovar (bsscfg:join) with the 70-byte
-	 * ext_join_params, exactly as Linux brcmfmac does during connect
-	 * (docs/LINUX_MFP_IOVAR_TRACE.md).  The SET_SSID dcmd leaves the
-	 * fw-supplicant 4-way incomplete on this fw (LINK reason=2).
+	 * Join with the "join" iovar and the 70-byte ext_join_params, as Linux
+	 * does.  SET_SSID leaves the firmware 4-way incomplete on this firmware
+	 * (LINK reason 2).
 	 */
 	{
 		struct bwfm_ext_join_params ejp;
@@ -1447,11 +1324,10 @@ bwfm_join_wpa2_raw(struct bwfm_softc *sc, const uint8_t bssid[6],
 		chanspec = bwfm_lookup_bssid_chanspec(sc, bssid);
 		if (chanspec == 0) {
 			/*
-			 * The chanspec cache holds only the last-scanned
-			 * bssid; on a miss, fall back to the net80211 bss
-			 * node channel (populated by ieee80211_sta_join),
-			 * else bsscfg:join auto-scans and can miss the AP
-			 * (SET_SSID NO_NETWORKS).
+			 * The chanspec cache holds only the last scanned BSSID.
+			 * On a miss use the bss node's channel; without one,
+			 * bsscfg:join scans by itself and can miss the AP
+			 * (NO_NETWORKS).
 			 */
 			struct ieee80211vap *jv =
 			    TAILQ_FIRST(&sc->sc_ic.ic_vaps);
@@ -1505,12 +1381,9 @@ fail:
 }
 
 /*
- * Remember what we asked the firmware to join, so the link-up path can
- * put net80211 on the same BSS if it is still in SCAN when the firmware
- * reports the link (bwfm_link_task).  Every join path must call it: a
- * join that skips it leaves the previous network here, and the link
- * task then anchors net80211 to that BSS instead, which wpa_supplicant
- * sees as the wrong BSSID and disconnects from.
+ * Record the join target so bwfm_link_task can put net80211 on the same BSS if
+ * it is still in SCAN at link-up.  Every join path must call this, or link-up
+ * anchors net80211 to the previous BSS and wpa_supplicant disconnects.
  */
 static void
 bwfm_note_join(struct bwfm_softc *sc, const struct ieee80211_node *ni)
@@ -1531,10 +1404,8 @@ bwfm_join_wpa2(struct bwfm_softc *sc, struct ieee80211_node *ni)
 }
 
 /*
- * Drive an open-system join via BCDC.  Build the join params from the
- * VAP's bss_node (SSID + BSSID picked by net80211's scan picker) and
- * issue SET_SSID; firmware does auth + assoc and emits a LINK event
- * on success.
+ * Open-system join: SET_SSID with the SSID and BSSID of the vap's bss node.
+ * The firmware authenticates, associates and sends LINK.
  */
 static int
 bwfm_join_open(struct bwfm_softc *sc, struct ieee80211_node *ni)
@@ -1557,17 +1428,10 @@ bwfm_join_open(struct bwfm_softc *sc, struct ieee80211_node *ni)
 		slen = BWFM_MAX_SSID_LEN;
 
 	/*
-	 * Reset chip security/infra state to known-open before
-	 * SET_SSID.  Without this, leftover wsec=AES + wpa_auth=
-	 * WPA2_PSK from an earlier bwfm_join_wpa2_raw keeps the
-	 * chip in WPA2 mode: it'll silently drop probe responses
-	 * that don't include matching RSN IEs and never reach AUTH.
-	 *
-	 * Do NOT wrap in DOWN/UP: Linux brcmfmac doesn't, and the
-	 * BCM43455 fw 7.45.98 join state machine never fires AUTH
-	 * after a DOWN/UP cycle (the iovars take effect, but
-	 * SET_SSID returns 0 and nothing goes out on the air).
-	 * Just program the iovars on the already-UP chip.
+	 * Reset security to open first: leftover WPA2 settings make the chip
+	 * drop probe responses without a matching RSN element.  No DOWN/UP
+	 * here; on BCM43455 fw 7.45.98 a DOWN/UP cycle stops the join from ever
+	 * sending AUTH.
 	 */
 	v = htole32(1);
 	(void)bwfm_dcmd_set(sc, BWFM_C_SET_INFRA, &v, sizeof(v));
@@ -1585,13 +1449,9 @@ bwfm_join_open(struct bwfm_softc *sc, struct ieee80211_node *ni)
 	memcpy(join.assoc.bssid, ni->ni_bssid, 6);
 
 	/*
-	 * Push the fw-cached chanspec into the SET_SSID payload when we
-	 * have one.  chanspec_num=0 ("any channel") forces the chip to
-	 * re-scan for the target SSID, and on BCM43455 fw 7.45.x that
-	 * silent-scan path doesn't always converge to AUTH (SET_SSID
-	 * returns rc=0 but no AUTH event ever fires).  Passing the
-	 * exact chanspec the fw itself reported in the last ESCAN_RESULT
-	 * lets the chip skip the rediscovery and park directly.
+	 * Use the chanspec from the last ESCAN_RESULT when there is one.  With
+	 * chanspec_num 0 the chip rescans, and on BCM43455 fw 7.45.x that often
+	 * never reaches AUTH.
 	 */
 	chanspec = bwfm_lookup_bssid_chanspec(sc, ni->ni_bssid);
 	if (chanspec != 0) {
@@ -1619,11 +1479,8 @@ bwfm_join_open(struct bwfm_softc *sc, struct ieee80211_node *ni)
 }
 
 /*
- * Trace-only newstate hook.  AUTH/ASSOC join dispatch is owned by
- * the FullMAC framework (fmac_newstate -> bwfm_fmop_assoc, which
- * defers to bwfm_assoc_task on taskqueue_thread); this wrapper
- * keeps the per-transition log line and chains to net80211's
- * default sta_newstate so SCAN / INIT / RUN walks behave.
+ * newstate hook: log the transition and chain to net80211's sta_newstate.
+ * Joins are started by the FullMAC framework (bwfm_fmop_assoc).
  */
 static int
 bwfm_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
@@ -1634,14 +1491,10 @@ bwfm_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	BWFM_DPRINTF(sc, BWFM_DEBUG_STATE, "newstate %d -> %d arg=%d\n",
 	    vap->iv_state, nstate, arg);
 	/*
-	 * Give the bss node its association ID before net80211 runs RUN,
-	 * not after (bwfm_link_ran does it too, late).  sta_newstate's RUN
-	 * notifies wpa_supplicant, which answers an already-queued message
-	 * 1 within a millisecond.  When the firmware's EAPOL arrives ahead
-	 * of the link-up and ni_associd is still 0, ieee80211_start_pkt
-	 * drops message 2 as "sta not associated", the send fails and
-	 * wpa_supplicant deauthenticates with reason 1.  The FullMAC
-	 * firmware owns the real AID.
+	 * Set the bss node's AID before RUN.  RUN wakes wpa_supplicant, which
+	 * may send message 2 at once; with ni_associd still 0
+	 * ieee80211_start_pkt drops it and the handshake fails.  The firmware
+	 * holds the real AID.
 	 */
 	if (nstate == IEEE80211_S_RUN && vap->iv_opmode == IEEE80211_M_STA &&
 	    vap->iv_bss != NULL && vap->iv_bss->ni_associd == 0) {
@@ -1652,9 +1505,8 @@ bwfm_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 }
 
 /*
- * Deferred scan-completion notifier.  Runs on taskqueue_thread so we
- * call ieee80211_scan_done() with the correct lock context; USB
- * callback context is not safe.
+ * Scan done, run from taskqueue_thread: ieee80211_scan_done cannot be called
+ * from the USB callback.
  */
 static void
 bwfm_scan_done_task(void *arg, int pending)
@@ -1669,16 +1521,8 @@ bwfm_scan_done_task(void *arg, int pending)
 }
 
 /*
- * Deferred link state transition.  Firmware emits LINK up when it's
- * fully associated and the 4-way handshake completed; net80211 at
- * that point is sitting in AUTH (from ieee80211_sta_join walking the
- * vap there).  We fast-forward
- * AUTH -> ASSOC -> RUN here because the firmware did the actual
- * mgmt-frame work that net80211's SoftMAC state machine would
- * otherwise expect us to do.
- *
- * This is the iwm-style hook-override pattern: each transition
- * shortcuts to the next because the chip is already past it.
+ * Link-up from the firmware.  The chip has already associated, so move net80211
+ * from AUTH through ASSOC to RUN here.
  */
 static int	bwfm_sta_join_from_cache(struct bwfm_softc *sc);
 
@@ -1686,7 +1530,7 @@ static int	bwfm_scb_authorize(struct bwfm_softc *, const uint8_t[6]);
 static bool	bwfm_vap_bssid(struct ieee80211vap *,
 		    uint8_t[IEEE80211_ADDR_LEN]);
 
-/* frames we must send before silence counts as a dead link */
+/* frames sent before silence counts as a dead link */
 #define	BWFM_LH_MIN_TX	5
 #define	BWFM_LH_TICK	2	/* seconds between checks */
 /* seconds after an rx buffer shortage that silence is checked closely */
@@ -1705,13 +1549,9 @@ bwfm_link_ran(struct bwfm_softc *sc, struct ieee80211vap *vap)
 	struct ieee80211_node *ni;
 
 	/*
-	 * net80211 was fast-forwarded to RUN without parsing a real
-	 * association response, so the bss node's association ID stays
-	 * 0.  ieee80211_start_pkt() discards every data frame from a
-	 * node with ni_associd == 0 ("sta not associated"), which
-	 * silently drops all DHCP/IP traffic before it reaches the
-	 * driver.  The FullMAC firmware owns the real association; give
-	 * net80211 a valid-looking (nonzero) AID so the data path opens.
+	 * net80211 skipped the association response, so the bss node's AID is 0
+	 * and ieee80211_start_pkt would drop every data frame.  Give it a
+	 * nonzero AID; the firmware owns the real one.
 	 */
 	/* The com lock keeps iv_bss in place; the reference outlasts it. */
 	IEEE80211_LOCK(vap->iv_ic);
@@ -1725,22 +1565,15 @@ bwfm_link_ran(struct bwfm_softc *sc, struct ieee80211vap *vap)
 	}
 	IEEE80211_UNLOCK(vap->iv_ic);
 	/*
-	 * FullMAC port authorization.  When the firmware ran the
-	 * 4-way itself (fw supplicant, sup_wpa=1) there is no host
-	 * supplicant to open net80211's 802.1x controlled port, so
-	 * net80211 leaves it closed and only EAPOL crosses the link:
-	 * DHCP/IP get dropped and the vap is torn down.  The fw
-	 * link-up means the 4-way completed and keys are plumbed in
-	 * the chip, so open the port here to let data flow.
+	 * With the firmware supplicant (sup_wpa=1) no host supplicant opens
+	 * net80211's 802.1x port.  LINK up means the firmware finished the
+	 * 4-way, so open it here.
 	 */
 	if (sc->sc_sup_wpa_current != 0 && ni != NULL) {
 		ieee80211_node_authorize(ni);
 		/*
-		 * Also authorize the chip data-plane SCB, or the
-		 * fw drops every data frame despite the completed
-		 * 4-way.  The host-EAPOL path does this from
-		 * bwfm_fmop_set_key; the fw-supplicant path never
-		 * calls set_key, so do it here on link-up.
+		 * Authorize the peer in the firmware too, or it drops all data.
+		 * The host-EAPOL path does this from bwfm_fmop_set_key.
 		 */
 		(void)bwfm_scb_authorize(sc, ni->ni_bssid);
 		device_printf(sc->sc_dev, "link task: authorized 802.1x port "
@@ -1758,7 +1591,10 @@ bwfm_link_ran(struct bwfm_softc *sc, struct ieee80211vap *vap)
 		    BWFM_LH_TICK * hz);
 }
 
-/* Flip PM away from its current mode and back, so the AP hears our state. */
+/*
+ * Flip PM away from its current mode and back, so the AP hears the station's
+ * state.
+ */
 static void
 bwfm_linkcheck_nudge(struct bwfm_softc *sc, const char *why)
 {
@@ -1818,7 +1654,10 @@ bwfm_linkcheck_task(void *arg, int pending __unused)
 	} else if (tx - sc->sc_lh_tx_base >= BWFM_LH_MIN_TX &&
 	    time_uptime - sc->sc_lh_rx_ts >= quiet &&
 	    !sc->sc_lh_nudged) {
-		/* The AP may think we doze; a PM change sends it fresh nulls. */
+		/*
+		 * The AP may think the station dozes; a PM change sends it
+		 * fresh nulls.
+		 */
 		sc->sc_lh_nudged = true;
 		bwfm_linkcheck_nudge(sc, fast ?
 		    "no unicast heard just after an rx buffer shortage" :
@@ -1840,7 +1679,7 @@ bwfm_linkcheck_task(void *arg, int pending __unused)
 	    BWFM_LH_TICK * hz);
 }
 
-/* hand the framework the elements of the association request the firmware sent */
+/* give the framework the association request elements the firmware sent */
 static void
 bwfm_assoc_ies(struct bwfm_softc *sc)
 {
@@ -1897,15 +1736,9 @@ bwfm_link_task(void *arg, int pending)
 	}
 
 	/*
-	 * Ask the FullMAC framework to fast-forward to RUN.  It only
-	 * does the walk when the vap is already in AUTH/ASSOC with a
-	 * populated iv_bss + ni_chan, exactly the safe case for
-	 * ieee80211_sync_curchan.  ENOENT means "not in a fast-
-	 * forwardable state": fall back to the driver-specific
-	 * scan-cache lookup / kick-a-scan recovery below.  Without
-	 * this fallback, raw join dispatch leaves the vap stuck in
-	 * INIT and the EAPOL frames the chip is forwarding hit a vap
-	 * with no listener.
+	 * Ask the framework to move to RUN; it does so only from AUTH or ASSOC
+	 * with iv_bss and ni_chan set.  On ENOENT fall back to the scan-cache
+	 * join below, or the vap stays in INIT and EAPOL has no listener.
 	 */
 	/* net80211 still holds an older BSS than the one the firmware joined */
 	stale = vap->iv_opmode == IEEE80211_M_STA &&
@@ -1927,12 +1760,9 @@ bwfm_link_task(void *arg, int pending)
 	}
 
 	/*
-	 * The firmware is joined but net80211 is still in INIT or SCAN (a
-	 * join that wpa_supplicant's MLME request could not anchor, or a
-	 * scan still running): put net80211 on the BSS from the scan
-	 * cache, then finish the walk to RUN here.  The firmware sends one
-	 * LINK up per join, so waiting for the next LINK event would wait
-	 * forever and wpa_supplicant would time out.
+	 * The firmware is joined but net80211 is in INIT or SCAN.  Join from
+	 * the scan cache and finish the walk to RUN here; the firmware sends
+	 * only one LINK up per join.
 	 */
 	if ((stale || vap->iv_state == IEEE80211_S_INIT ||
 	    vap->iv_state == IEEE80211_S_SCAN) &&
@@ -1940,10 +1770,8 @@ bwfm_link_task(void *arg, int pending)
 		int i, rc;
 
 		/*
-		 * Stop net80211's scan before joining from its cache.  Calling
-		 * sta_join while the scan task is still adding and ageing
-		 * entries corrupts the scan list, and the next flush on INIT
-		 * panics in sta_flush.
+		 * Stop net80211's scan first: sta_join during a running scan
+		 * corrupts the scan list and later panics in sta_flush.
 		 */
 		if (sc->sc_ic.ic_flags & IEEE80211_F_SCAN) {
 			ieee80211_cancel_scan(vap);
@@ -1965,9 +1793,10 @@ bwfm_link_task(void *arg, int pending)
 		if (rc == ENETDOWN)
 			return;
 		if (rc != 0) {
-			/* Nothing to join to in cache yet.  Kick a scan so
-			 * the next LINK up has a populated cache to anchor
-			 * the vap walk on. */
+			/*
+			 * Nothing in the cache yet: scan, so the next LINK up
+			 * can find the BSS.
+			 */
 			if (vap->iv_state == IEEE80211_S_INIT || stale)
 				(void)ieee80211_new_state(vap,
 				    IEEE80211_S_SCAN, -1);
@@ -1976,7 +1805,9 @@ bwfm_link_task(void *arg, int pending)
 		/* sta_join's walk to AUTH runs on net80211's taskqueue. */
 		for (i = 0; i < 20 && !BWFM_DYING(sc) && BWFM_LINK_UP(sc); i++) {
 			pause("bwfmlnk", hz / 10);
-			/* the link or the radio went away while we slept */
+			/*
+			 * the link or the radio went away while this task slept
+			 */
 			if (!BWFM_LINK_UP(sc) || !BWFM_WLC_UP(sc)) {
 				device_printf(sc->sc_dev,
 				    "link task: link lost during "
@@ -2008,12 +1839,9 @@ bwfm_link_task(void *arg, int pending)
 }
 
 /*
- * Install a derived PTK / GTK / WEP key on the chip via
- * the "wsec_key" iovar.  Called from iv_key_set after userspace
- * wpa_supplicant completes the 4-way handshake and hands us the PTK
- * (key_index=0 with peer EA + PRIMARY_KEY flag) and GTK
- * (key_index=1..3 with broadcast EA).  algo=OFF + len=0 clears the
- * slot.
+ * Install a PTK, GTK or WEP key with the "wsec_key" iovar.  key_index 0 with
+ * the peer address is the PTK, 1-3 with the broadcast address a GTK.  algo OFF
+ * with len 0 clears the slot.
  */
 static int
 bwfm_set_key(struct bwfm_softc *sc, uint32_t key_index, uint32_t algo,
@@ -2027,10 +1855,8 @@ bwfm_set_key(struct bwfm_softc *sc, uint32_t key_index, uint32_t algo,
 		return (EINVAL);
 
 	/*
-	 * 164-byte "wsec_key" iovar: matches Linux brcmf_wsec_key_le
-	 * exactly.  Used instead of the 37-byte BWFM_C_SET_KEY=45 dcmd:
-	 * BCM43455 fw 7.45.x rejects the legacy dcmd with BCME_BADARG
-	 * and only services the iovar form.
+	 * 164-byte "wsec_key" iovar (Linux brcmf_wsec_key_le).  BCM43455 fw
+	 * 7.45.x refuses the 37-byte BWFM_C_SET_KEY (45) dcmd with BCME_BADARG.
 	 */
 	memset(&wk, 0, sizeof(wk));
 	wk.index = htole32(key_index);
@@ -2054,12 +1880,9 @@ bwfm_set_key(struct bwfm_softc *sc, uint32_t key_index, uint32_t algo,
 }
 
 /*
- * BRCMF_C_SET_SCB_AUTHORIZE (121) with the AP's MAC.  Linux sends it when
- * cfg80211's change_station marks the peer authorized (wpa_supplicant
- * does that after the 4-way); we send it after the pairwise key.  It
- * tells the chip's data-plane that frames to/from the AP are now authorized
- * (i.e. keys are in place and encryption can run).  Without this
- * the chip drops every data frame even after successful 4-way.
+ * BRCMF_C_SET_SCB_AUTHORIZE (121) with the AP's address: lets the firmware pass
+ * data to and from the AP once keys are in.  Linux sends it when the peer is
+ * marked authorized; here it follows the pairwise key.
  */
 static int
 bwfm_scb_authorize(struct bwfm_softc *sc, const uint8_t ap_mac[6])
@@ -2077,13 +1900,9 @@ bwfm_scb_authorize(struct bwfm_softc *sc, const uint8_t ap_mac[6])
 }
 
 /*
- * FullMAC key hooks.  userspace wpa_supplicant runs the 4-way
- * handshake (because sup_wpa=0 disables the firmware supplicant) and
- * then asks net80211 to install the derived PTK + GTK.  net80211 calls
- * these hooks; we forward the keys to the chip via the "wsec_key" iovar.
- *
- * net80211's IEEE80211_CIPHER_* maps to BWFM_CRYPTO_ALGO_* one-to-one
- * for AES-CCM and TKIP.  WEP is supported for completeness.
+ * Key hooks.  wpa_supplicant runs the 4-way (sup_wpa=0) and net80211 passes the
+ * keys here; they go to the chip with "wsec_key".  Ciphers map one-to-one for
+ * AES-CCM, TKIP and WEP.
  */
 static uint32_t
 bwfm_cipher_to_algo(uint8_t cipher)
@@ -2094,9 +1913,8 @@ bwfm_cipher_to_algo(uint8_t cipher)
 		return (BWFM_CRYPTO_ALGO_AES_CCM);
 	case IEEE80211_CIPHER_BIP_CMAC_128:
 		/*
-		 * The IGTK goes in as AES-CCM with key index 4 or 5; the
-		 * firmware uses BIP for those indexes.  Linux brcmfmac's
-		 * brcmf_cfg80211_add_key does the same.
+		 * The IGTK goes in as AES-CCM at key index 4 or 5; the firmware
+		 * uses BIP there (Linux brcmf_cfg80211_add_key).
 		 */
 		return (BWFM_CRYPTO_ALGO_AES_CCM);
 	case IEEE80211_CIPHER_TKIP:
@@ -2108,19 +1926,12 @@ bwfm_cipher_to_algo(uint8_t cipher)
 	}
 }
 
+/* vap create: chain iv_newstate through bv_newstate. */
 /*
- * net80211 vap clone hook.  Returns a freshly-minted ieee80211vap
- * wrapper; we chain the parent's iv_newstate through bv_newstate so
- * the bwfm hook can intercept transitions and push them to the
- * firmware before falling through to the net80211 default.
- */
-/*
- * Give the firmware the vap's address.  A FullMAC chip builds and filters
- * frames on the chip from its cur_etheraddr, so a vap created with an
- * address of its own (wlan create ... wlanaddr, which lagg(4) failover
- * needs so the wired and wireless ports share one) does nothing until the
- * firmware has it.  Written on every create, which also puts the factory
- * address back after an override.
+ * Give the firmware the vap's MAC address (cur_etheraddr).  The chip filters
+ * frames by it, so an address set at create (wlan create ... wlanaddr, needed
+ * for lagg(4) failover) does nothing otherwise.  Written on every create, which
+ * also restores the factory address.
  */
 static void
 bwfm_set_fw_macaddr(struct bwfm_softc *sc,
@@ -2135,10 +1946,8 @@ bwfm_set_fw_macaddr(struct bwfm_softc *sc,
 	    len >= sizeof(cur) && IEEE80211_ADDR_EQ(cur, mac))
 		return;
 	/*
-	 * Change it with the WLC down.  Linux sets cur_etheraddr directly;
-	 * the DOWN/UP around it is our own: changed with the radio up, this
-	 * firmware kept join state from the old address, and joins from the
-	 * new one timed out authenticating.
+	 * Set it with the WLC down.  Changed while up, this firmware kept join
+	 * state from the old address and joins from the new one timed out.
 	 */
 	(void)bwfm_dcmd_set(sc, BWFM_C_DOWN, &v, sizeof(v));
 	error = bwfm_iovar_set(sc, "cur_etheraddr", mac, IEEE80211_ADDR_LEN);
@@ -2179,12 +1988,8 @@ bwfm_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ],
 	bwfm_set_fw_macaddr(sc, mac);
 
 	/*
-	 * Wire the standard net80211 ifmedia callbacks.  With NULL
-	 * media_status wpa_supplicant's BSD driver bails at
-	 * SIOCGIFMEDIA with "Programming error" and never runs a
-	 * scan, and the kernel logs `wlan0: ifmedia_ioctl: ifm_status
-	 * is NULL; please fix miibus/driver order`.  wlan.ko exports
-	 * both functions, and userland tools rely on them being wired.
+	 * wpa_supplicant's BSD driver fails SIOCGIFMEDIA without media_status
+	 * and never scans.
 	 */
 	ieee80211_vap_attach(vap, ieee80211_media_change,
 	    ieee80211_media_status, mac);
@@ -2193,12 +1998,9 @@ bwfm_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ],
 }
 
 /*
- * Leave the current network now, telling the AP: WLC_DISASSOC with reason
- * 3 (deauthenticated because the station is leaving) to the BSS we are
- * joined to.  Without it, taking wlan0 down or destroying it leaves the
- * firmware, and so the AP, still associated, and the next join to that AP
- * starts from stale state on both sides.  Synchronous: callers can sleep
- * and need it done before they go on.
+ * Leave the current BSS: WLC_DISASSOC with reason 3 (station leaving).
+ * Otherwise taking wlan0 down leaves the firmware and AP associated and the
+ * next join starts from stale state.  Synchronous; may sleep.
  */
 static void
 bwfm_leave_bss(struct bwfm_softc *sc, const uint8_t bssid[6])
@@ -2280,14 +2082,10 @@ bwfm_vap_delete(struct ieee80211vap *vap)
 }
 
 /*
- * The interface went up or down; net80211 calls this from its taskqueue,
- * so it may sleep.  When the last running vap goes down, leave the
- * network (so "ifconfig wlan0 down" deauthenticates from the AP instead
- * of leaving the firmware joined) and take the radio down with WLC_DOWN.
- * The first one up brings the radio back with WLC_UP.  The firmware
- * stays loaded throughout, so coming back is quick.  Linux brcmfmac
- * likewise disconnects in ndo_stop, but it does not send WLC_DOWN; it
- * sends WLC_UP once, when the dongle is configured on open.
+ * Interface up or down, from net80211's taskqueue (may sleep).  When the last
+ * vap goes down, leave the BSS and send WLC_DOWN; the first vap up sends
+ * WLC_UP.  The firmware stays loaded.  Linux disconnects on stop but does not
+ * send WLC_DOWN.
  */
 static void
 bwfm_parent(struct ieee80211com *ic)
@@ -2327,11 +2125,9 @@ bwfm_parent(struct ieee80211com *ic)
 				atomic_store_bool(&sc->sc_wlc_up, true);
 		}
 		/*
-		 * net80211 marks the first vap running and leaves the rest
-		 * of its start to us: it expects ic_parent to call
-		 * ieee80211_start_all once the device is up.  Without it a
-		 * vap brought up by a single SIOCSIFFLAGS, as hostapd does,
-		 * stays in INIT and its BSS never starts.
+		 * net80211 expects ic_parent to call ieee80211_start_all.
+		 * Without it a vap brought up by one SIOCSIFFLAGS (as hostapd
+		 * does) stays in INIT.
 		 */
 		ieee80211_start_all(ic);
 	}
@@ -2339,15 +2135,10 @@ bwfm_parent(struct ieee80211com *ic)
 
 /* hand a data frame to the transport to send */
 /*
- * net80211 hands ic_transmit 802.11-encapsulated frames (802.11 header +
- * RFC1042 LLC/SNAP); FullMAC firmware takes plain 802.3 and does its own
- * encapsulation.  Convert back; every transport uses this one.  The
- * firmware cannot parse 802.11 frames sent as if they were Ethernet, and
- * wpa_supplicant's 4-way replies would never reach the AP.
- *
- * 0 with *mp rewritten to 802.3; EAGAIN for a management/control frame
- * (the firmware runs MLME: drop it); or an errno if the mbuf could not be
- * made contiguous (*mp is then NULL).
+ * net80211 hands ic_transmit 802.11 frames with RFC1042 LLC/SNAP; the firmware
+ * wants 802.3 and does its own encapsulation, so convert back.  Returns 0 with
+ * *mp rewritten, EAGAIN for management and control frames (drop them), or an
+ * errno with *mp NULL.
  */
 int
 bwfm_deencap_80211(struct mbuf **mp)
@@ -2418,18 +2209,14 @@ bwfm_transmit(struct ieee80211com *ic, struct mbuf *m)
 	bool mcast;
 
 	/*
-	 * Each frame carries a node reference in m_pkthdr.rcvif, which
-	 * the driver must drop once it has the frame.  On an error
-	 * net80211 would drop it itself and free the mbuf, but the
-	 * transports always consume the mbuf: bwfm_deencap_80211 may have
-	 * replaced its head, and the queues free it when they are full.
-	 * Handing back an error would make net80211 use and free it a
-	 * second time, which panicked an access point sending faster than
-	 * SDIO could carry.  So count the error here and report success.
+	 * Always consume the frame and its node reference and return 0.  The
+	 * transports free the mbuf on error and bwfm_deencap_80211 may have
+	 * replaced its head, so an error return would make net80211 free it
+	 * twice.
 	 */
 	ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
 	m->m_pkthdr.rcvif = NULL;
-	/* the transport consumes the mbuf, so note what we count first */
+	/* the transport consumes the mbuf, so note what to count first */
 	len = m->m_pkthdr.len;
 	mcast = (m->m_flags & (M_BCAST | M_MCAST)) != 0;
 	error = sc->sc_bus_ops->bs_txdata(sc, m);
@@ -2452,15 +2239,10 @@ bwfm_transmit(struct ieee80211com *ic, struct mbuf *m)
 }
 
 /*
- * A raw 802.11 frame from net80211: probe requests from its software
- * scan, and the like.  A FullMAC chip builds and sends its own
- * management frames, and the transports' data path only carries 802.3,
- * so complete the frame as sent and drop it.  Passing it on would be
- * wrong twice over: the chip cannot use it, and on SDIO the send sleeps
- * in the MMC stack while net80211's scan task holds the com lock, which
- * panics ("sleeping thread holds bwfm0_com_lock").
- * ieee80211_tx_complete frees the mbuf and the node reference
- * ieee80211_raw_output took.
+ * Raw 802.11 frames, such as probe requests from net80211's scan.  The chip
+ * builds its own management frames and the data path carries only 802.3, so
+ * complete and drop them.  Sending on SDIO would also sleep under the com lock.
+ * ieee80211_tx_complete frees the mbuf and the node reference.
  */
 static int
 bwfm_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
@@ -2471,11 +2253,9 @@ bwfm_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 }
 
 /*
- * Build an escan request and send it with the "escan" iovar.  All
- * channels; an SSID, when given, is probed for by name next to the
- * wildcard, so every AP heard is still reported.  The firmware emits an
- * ESCAN_RESULT event per BSS discovered, then a terminating
- * ESCAN_RESULT with status=SUCCESS.
+ * Start an escan on all channels with the "escan" iovar.  A given SSID is
+ * probed by name beside the wildcard.  The firmware sends an ESCAN_RESULT per
+ * BSS and a final one with status SUCCESS.
  */
 static int
 bwfm_dispatch_scan(struct bwfm_softc *sc, const uint8_t *ssid,
@@ -2491,16 +2271,9 @@ bwfm_dispatch_scan(struct bwfm_softc *sc, const uint8_t *ssid,
 	int err;
 
 	/*
-	 * Refuse if a scan is already in flight.  Mirrors Linux brcmfmac's
-	 * BRCMF_SCAN_STATUS_BUSY (cfg80211.c:1524) returning
-	 * -EAGAIN.  Without it, three back-to-back
-	 * `ifconfig wlan0 scan` invocations push three escan iovars
-	 * to the chip and panic the kernel as their ESCAN_RESULT
-	 * streams interleave through the SDPCM ctl path.
-	 *
-	 * Cleared by the terminator ESCAN_RESULT (any non-PARTIAL
-	 * status) routed through bwfm_handle_event, mirroring
-	 * brcmf_notify_escan_complete.
+	 * One scan at a time, as Linux BRCMF_SCAN_STATUS_BUSY.  Overlapping
+	 * escans interleave their results on the SDPCM control path and
+	 * panic.  Cleared by the final ESCAN_RESULT.
 	 */
 	if (!atomic_cmpset_int((volatile u_int *)&sc->sc_scan_busy, 0, 1)) {
 		/*
@@ -2544,13 +2317,9 @@ bwfm_dispatch_scan(struct bwfm_softc *sc, const uint8_t *ssid,
 	}
 
 	/*
-	 * Pump rx synchronously until the terminator ESCAN_RESULT
-	 * clears sc_scan_busy (or 3 s elapse).  Required because
-	 * SDIO has no async rx thread: events only get processed
-	 * inside an rx_frames poll.  Without this the caller returns
-	 * before any ESCAN_RESULT is delivered and the scan cache
-	 * stays empty AND sc_scan_busy stays set, rejecting the next
-	 * scan request with EAGAIN forever.
+	 * SDIO has no receive thread, so poll for events until the final
+	 * ESCAN_RESULT clears sc_scan_busy, for up to 3 s.  Otherwise no
+	 * results arrive and the busy flag stays set.
 	 */
 	/*
 	 * Transports with their own receive context (USB, PCIe) leave the
@@ -2575,25 +2344,9 @@ bwfm_set_channel(struct ieee80211com *ic)
 }
 
 /*
- * Promiscuous-mode and multicast-filter callbacks.  Called from
- * net80211's update_promisc / update_mcast taskqueue entrypoints
- * (ieee80211_proto.c:1832-1846): safe to sleep, BCDC iovars OK.
- *
- * What Linux does (brcmfmac/core.c:_bwfmf_set_multicast_list):
- *   - mcast_list iovar:  list of host's multicast group MAC addresses
- *     so chip RXes their frames.  Payload = {u32 count; u8 mac[count][6];}.
- *   - allmulti iovar:    bool; if true chip RXes ALL multicast (promisc
- *     subset).  Linux sets it from IFF_ALLMULTI, and forces it on if
- *     mcast_list is rejected.
- *   - cmd 10 SET_PROMISC: full promisc mode toggle.
- *
- * We always send allmulti=1 (cheap, chip RXes all multicast), and let
- * SET_PROMISC reflect IFF_PROMISC.  Per-group mcast_list filtering
- * would be an optimisation; the chip-side packet count with
- * allmulti=1 is small enough not to need it.
- *
- * BCME_UNSUPPORTED on SET_PROMISC is OK: chip just doesn't support
- * it; we already filter by MAC at the chip via cur_etheraddr.
+ * Promiscuous and multicast updates, from net80211's taskqueue (may sleep).
+ * Multicast always uses allmulti=1 rather than an mcast_list; SET_PROMISC
+ * follows IFF_PROMISC.  BCME_UNSUPPORTED on SET_PROMISC is fine.
  */
 static void
 bwfm_update_promisc(struct ieee80211com *ic)
@@ -2626,10 +2379,8 @@ bwfm_update_mcast(struct ieee80211com *ic)
 }
 
 /*
- * Decode the pre-2014 Broadcom chanspec encoding used by the 43236
- * firmware blob.  bits[15:12] = band (1 = 5 GHz, 2 = 2.4 GHz),
- * bits[7:0] = channel number.  Newer firmware uses a different layout
- * (band in the top 2 bits); see below for how both are handled.
+ * Band of a chanspec.  Pre-2014 firmware (BCM43236) puts the band in bits
+ * 15-12, newer firmware in bits 15-14; the channel is bits 7-0.
  */
 bool
 bwfm_chanspec_is_5ghz(uint16_t chanspec)
@@ -2637,19 +2388,8 @@ bwfm_chanspec_is_5ghz(uint16_t chanspec)
 	uint8_t chan = (uint8_t)(chanspec & 0xff);
 
 	/*
-	 * Two encodings in the wild:
-	 *  - Pre-2014 (BCM43236-era): band lives in bits 15-12,
-	 *    0x1000 = 5G, 0x2000 = 2G.
-	 *  - Modern (BCM43455 fw 7.45.x):
-	 *    band in bits 15-14, 0xc000 = 5G, 0x0000 = 2G;
-	 *    chanspecs in this scheme look like 0x10xx for 2.4 GHz
-	 *    (e.g. 0x1001 for ch 1, 0x1002 for ch 2) where the
-	 *    high nibble is BW + sideband, not band.
-	 *
-	 * Rather than guess which encoding fw is using, derive the
-	 * band from the channel number (1-14 = 2.4G, 36+ = 5G).
-	 * channel numbers are unambiguous within the regulatory
-	 * domain and what `ieee80211_ieee2mhz` actually needs.
+	 * The band bits differ between the encodings, so go by the channel
+	 * number: 1-14 is 2.4 GHz, 36 and up 5 GHz.
 	 */
 	if (chan >= 1 && chan <= 14)
 		return (false);
@@ -2697,16 +2437,9 @@ bwfm_chanspec_to_chan(struct bwfm_softc *sc, uint16_t chanspec)
 }
 
 /*
- * Compute a Broadcom d11ac chanspec from an IEEE channel number.
- * Used when building bsscfg:join ext_assoc_params for a target AP
- * whose ni_chan->ic_ieee we know.  Format (per Linux brcmu_d11ac):
- *   [15:14] band: 00 = 2.4 GHz, 11 = 5 GHz
- *   [13:11] bw:   010 = 20 MHz (we only set 20 here; chip will
- *                 negotiate wider with the AP via HT/VHT IEs)
- *   [10:8]  sb:   000 = none (control = center for 20 MHz)
- *   [7:0]   channel number
- *
- * Examples: ch1/2.4G/20MHz = 0x1001; ch36/5G/20MHz = 0xd024.
+ * D11AC 20 MHz chanspec (Linux brcmu_d11ac): band [15:14] 00 = 2.4 GHz, 11 = 5
+ * GHz; bw [13:11] 010 = 20 MHz; sideband [10:8] 0; channel [7:0].  Example: ch1
+ * = 0x1001, ch36 = 0xd024.  The chip negotiates wider widths itself.
  */
 uint16_t
 bwfm_chan_to_chanspec_d11ac(uint8_t chan)
@@ -2720,18 +2453,10 @@ bwfm_chan_to_chanspec_d11ac(uint8_t chan)
 }
 
 /*
- * D11N chanspec for pre-2014 firmware (BCM43143 / BCM43236 / BCM43242).
- * Layout (Linux brcmu_d11.h, brcmu_d11n_encchspec):
- *   [13:12] band: 0x2000 = 2.4 GHz, 0x1000 = 5 GHz
- *   [11:10] bw:   0x0800 = 20 MHz  (wider negotiated via HT IEs)
- *   [9:8]   sb:   0x0300 = none; brcmu_d11n_encchspec sets it for every
- *                 20 MHz channel (0x0100 and 0x0200 are the 40 MHz
- *                 control sidebands)
- *   [7:0]   channel number
- *
- * Examples: ch9/2.4G/20MHz = 0x2b09; ch36/5G/20MHz = 0x1b24.  The
- * BCM43236b rejects SET_SSID with BCME_BADCHAN (-20) when the sideband
- * is left at 00 (0x2809), and likewise for the D11AC value 0x1009.
+ * D11N 20 MHz chanspec for pre-2014 firmware (BCM43143, BCM43236, BCM43242;
+ * Linux brcmu_d11n_encchspec): band [13:12] 0x2000 = 2.4 GHz, 0x1000 = 5 GHz;
+ * bw [11:10] 0x0800; sideband [9:8] 0x0300 (none).  Example: ch9 = 0x2b09, ch36
+ * = 0x1b24.  The BCM43236b refuses sideband 0 (0x2809) with BCME_BADCHAN.
  */
 uint16_t
 bwfm_chan_to_chanspec_d11n(uint8_t chan)
@@ -2739,7 +2464,7 @@ bwfm_chan_to_chanspec_d11n(uint8_t chan)
 	uint16_t chanspec = chan;
 
 	chanspec |= 0x0800;	/* 20 MHz */
-	chanspec |= 0x0300;	/* no sideband: the only one a 20 MHz channel has */
+	chanspec |= 0x0300;	/* no sideband (20 MHz) */
 	if (chan >= 36)
 		chanspec |= 0x1000;	/* 5 GHz */
 	else
@@ -2747,11 +2472,7 @@ bwfm_chan_to_chanspec_d11n(uint8_t chan)
 	return (chanspec);
 }
 
-/*
- * Dispatcher: pick the encoder that matches the firmware this chip runs.
- * Falls back to D11AC when sc_chip is unset (SDIO recipe path, or an
- * unrecognized chip that reached attach anyway).
- */
+/* Use the D11N or D11AC encoder for this chip; D11AC when sc_chip is unset. */
 uint16_t
 bwfm_chan_to_chanspec(struct bwfm_softc *sc, uint8_t chan)
 {
@@ -2841,20 +2562,12 @@ bwfm_query_ht(struct bwfm_softc *sc)
 }
 
 /*
- * Ask the firmware which channels the radio offers ("chanspecs") so
- * net80211 never offers a band or channel the chip cannot use.  The
- * bands follow from the list itself; WLC_GET_BANDLIST is only a
- * fallback.  Runs once at attach, with the firmware up.  On failure
- * the fixed table in bwfm_getradiocaps stays in use.
- *
- * The list is for the firmware's current country, so the 2.4 GHz
- * side keeps net80211's default channels 1-14 and lets the regdomain
- * choose among them; only 5 GHz, where the chips differ most, comes
- * from the list, merged with the list for DE, where old firmware such
- * as the BCM43236's gives 100-140 that its US list lacks.  It holds
- * every width (20, 40, 80 MHz), which runs past 1 KB on the BCM43455,
- * while the PCIe and USB control paths carry about 1 KB at most.  So
- * try sizes from large to small and keep the first that works.
+ * Read the channels the firmware offers ("chanspecs") so net80211 offers none
+ * the chip cannot use; WLC_GET_BANDLIST is the fallback.  2.4 GHz keeps
+ * net80211's channels 1-14.  5 GHz comes from the list, merged with DE's, since
+ * old firmware (BCM43236) lacks 100-140 for US.  The reply passes 1 KB on the
+ * BCM43455 and PCIe and USB control carry about 1 KB, so try sizes from large
+ * to small.
  */
 static const size_t bwfm_chanspecs_sizes[] = { 2048, 1536, 1000 };
 
@@ -2945,9 +2658,9 @@ bwfm_query_radio(struct bwfm_softc *sc)
 	if (rc == 0)
 		bwfm_radio_add_chanspecs(sc, list, len);
 	/*
-	 * Old firmware leaves 100-140 out of its US list; add DE's.  Start
-	 * at the size that just worked: on USB a larger request is never
-	 * answered and stalls attach for the 5 s control timeout.
+	 * Old firmware leaves 100-140 out of its US list; add DE's.  Start at
+	 * the size that worked: on USB a larger request is never answered and
+	 * stalls attach for 5 s.
 	 */
 	if (rc == 0 && sc->sc_bus_ops->bs_iovar_get == NULL) {
 		rc2 = ENOENT;
@@ -3049,11 +2762,8 @@ bwfm_getradiocaps(struct ieee80211com *ic, int maxchans, int *nchans,
 }
 
 /*
- * FullMAC ops table.  Each op drives the underlying dcmd / iovar.
- *
- * ENXIO is the agreed "I declined this op; framework, fall
- * through to the saved hook" sentinel.  Any other non-zero return
- * propagates to the caller as a real error.
+ * FullMAC ops.  ENXIO means the op is declined and the framework falls back to
+ * its saved hook; other errors are real.
  */
 static int
 bwfm_fmop_scan_start(struct ieee80211com *ic,
@@ -3064,19 +2774,9 @@ bwfm_fmop_scan_start(struct ieee80211com *ic,
 	int error;
 
 	/*
-	 * Bring the WLC layer up first if nothing has yet.
-	 *
-	 * Firmware refuses a scan with BCME_NOTUP (-4) until it has seen
-	 * BWFM_C_UP, and nothing else on the net80211 path issues it.
-	 * The fullmac ops have no "interface up" hook, and the join paths
-	 * that do issue UP cannot run first, because associating needs
-	 * scan results.  Without this a freshly created wlan0 comes up,
-	 * reports no carrier and returns an empty scan list forever, the
-	 * only clue being a status=-4 on the scan DCMD completion.
-	 *
-	 * Doing it here rather than adding an op puts it where the
-	 * failure is: this is the first thing net80211 asks the chip to
-	 * do that firmware can refuse for being down.
+	 * Bring the WLC up if nothing has yet.  The firmware refuses scans with
+	 * BCME_NOTUP (-4) until BWFM_C_UP, and a scan is the first thing
+	 * net80211 asks for.
 	 */
 	if (!BWFM_WLC_UP(sc)) {
 		v = htole32(1);
@@ -3123,22 +2823,10 @@ bwfm_fmop_scan_cancel(struct ieee80211com *ic)
 }
 
 /*
- * Configure chip for WPA2 with HOST-side EAPOL.  Used when net80211
- * (or wpa_supplicant via net80211) requests a WPA-protected assoc
- * but no PSK was staged via net.wlan.<n>.fullmac_pmk: meaning the
- * 4-way handshake will run in userspace, not in firmware.
- *
- * Differs from bwfm_join_wpa2_raw in two ways:
- *   - Skips sup_wpa (in-firmware supplicant enable).  BCM43455 fw
- *     7.45.x returns BCME_UNSUPPORTED on it anyway.
- *   - Skips wsec_pmk install entirely.  Host will install PTK/GTK
- *     via iv_key_set -> bwfm_fmop_set_key after the 4-way completes.
- *
- * Chip-side: SET_INFRA + SET_AUTH(OPEN) + wsec=AES + wpa_auth=
- * WPA2_PSK + UP + SET_SSID.  Chip then does OPEN auth + ASSOC with
- * RSN IE; AP sends EAPOL M1 as a regular DATA frame (ethertype
- * 0x888e), which bwfm_rx_frame hands to ieee80211_fmac_rx and on to
- * wpa_supplicant's bpf.
+ * WPA2 with the host running EAPOL (no PMK staged in net.wlan.<n>.fullmac_pmk).
+ * Unlike bwfm_join_wpa2_raw this skips sup_wpa (BCM43455 fw 7.45.x refuses it)
+ * and wsec_pmk; keys come later through bwfm_fmop_set_key.  EAPOL frames from
+ * the AP arrive as data (ethertype 0x888e).
  */
 static int
 bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
@@ -3159,11 +2847,8 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 		slen = BWFM_MAX_SSID_LEN;
 
 	/*
-	 * BCM43455 fw requires DOWN/UP around wsec + wpa_auth for
-	 * the new values to actually take effect (returns BCME_BADARG
-	 * if changed while data plane is up).  The chip's internal
-	 * BSS table from a prior scan survives DOWN/UP: it's the
-	 * RUN-state machinery that resets, not the cache.
+	 * BCM43455 firmware applies wsec and wpa_auth only across DOWN/UP
+	 * (BCME_BADARG while up).  Its scan table survives DOWN/UP.
 	 */
 #define	HOSTEAP_RC(iovar_or_cmd, call)					\
 	do {								\
@@ -3174,26 +2859,18 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	} while (0)
 
 	/*
-	 * DOWN before iovar block.  The chip-supplicant path
-	 * (bwfm_join_wpa2_raw) does DOWN->iovars->UP->join and
-	 * AUTH+ASSOC succeed; without the DOWN/UP wrap here host-EAPOL
-	 * gets AUTH status=2 TIMEOUT.  The wpaie, double wpa_auth,
-	 * cmd 205 and mfp/join_pref iovars below are compatible with
-	 * the DOWN/UP wrap.
+	 * DOWN before the iovars; without the DOWN/UP the host-EAPOL join gets
+	 * AUTH status 2 (timeout).
 	 */
 	v = htole32(0);
 	(void)bwfm_dcmd_set(sc, BWFM_C_DOWN, &v, sizeof(v));
 	device_printf(sc->sc_dev, "host-EAPOL: DOWN\n");
 
 	/*
-	 * bs_flowring_purge is deliberately not called here: purging at
-	 * this point breaks DHCP against a freshly restarted AP (the STA
-	 * associates and the 4-way appears to complete, but DHCPDISCOVER
-	 * never gets an OFFER and hostapd disassociates).  The purge
-	 * itself works (dev.bwfm_pci.N.delete_flowring); calling it here
-	 * is the wrong place.  The cause is not yet understood, likely
-	 * M4/M2 racing the PTK install on the fresh TID-7 ring, so the
-	 * hook stays in bus_ops until a better trigger point is found.
+	 * XXX: bs_flowring_purge is not called here.  Purging now breaks DHCP
+	 * against a freshly restarted AP (no OFFER, then disassociation).
+	 * Cause unknown, possibly the handshake racing the PTK install on the
+	 * new TID-7 ring.
 	 */
 
 	v = htole32(1);
@@ -3201,27 +2878,15 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	    bwfm_dcmd_set(sc, BWFM_C_SET_INFRA, &v, sizeof(v)));
 
 	/*
-	 * wpaie iovar - required together with the rest of the sequence
-	 * (double wpa_auth write, cmd 205, bsscfg:join).
-	 *
-	 * The RSN IE we send here MUST byte-for-byte match the IE
-	 * wpa_supplicant will send in M2 EAPOL / assoc-req.  Prefer the
-	 * exact bytes wpa_supplicant deposited into iv_appie_wpa via
-	 * IEEE80211_IOC_APPIE(IEEE80211_APPIE_WPA); fall back to a
-	 * WPA2-PSK+CCMP+MFPC template only if none was set.
-	 *
-	 * Also: whether wpa_supplicant advertises MFPC in that IE tells
-	 * us whether to set the mfp iovar to CAPABLE: the fw uses that
-	 * to include MFP fields in its own beacon-frame processing so
-	 * BIP-CMAC-128 mgmt-frame encryption can be negotiated.
+	 * The "wpaie" RSN element must match the one wpa_supplicant sends in
+	 * the association request and message 2: use its iv_appie_wpa, or a
+	 * WPA2-PSK/CCMP/MFPC template if none.  Its MFP bits also set the mfp
+	 * iovar.
 	 */
 	/*
-	 * The AKM wpa_supplicant chose: its association RSN element lists
-	 * exactly one.  The final wpa_auth below must name the same one,
-	 * as Linux brcmf_set_key_mgmt sets it from the connect request's
-	 * AKM; with PSK-SHA256 (which wpa_supplicant picks when MFP is
-	 * required) and wpa_auth left at plain PSK, the AP never answers
-	 * the association.
+	 * The AKM wpa_supplicant chose (its RSN element lists one).  The final
+	 * wpa_auth must match, as Linux brcmf_set_key_mgmt; with PSK-SHA256 and
+	 * wpa_auth left at PSK the AP never answers.
 	 */
 	uint8_t akm_sel = 2;	/* 00-0f-ac-2, PSK */
 	uint32_t sta_mfp = BWFM_MFP_NONE;
@@ -3268,17 +2933,12 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 		}
 		if (rsn_ie != NULL) {
 			/*
-			 * Walk the RSN IE to find the RSN capabilities word
-			 * and translate MFPC (0x0080) / MFPR (0x0040) into
-			 * BWFM_MFP_CAPABLE / BWFM_MFP_REQUIRED.  Layout is
-			 * tag(1) len(1) ver(2) group(4) pcnt(2)
-			 * pcs(4*pcnt) akmcnt(2) akm(4*akmcnt) caps(2)
-			 * ... optional pmkid + group_mgmt after caps.  Send
-			 * REQUIRED when the caller's IE has MFPR set,
-			 * CAPABLE when only MFPC is set, otherwise NONE.
-			 * Fw uses the mfp iovar as its own required/optional
-			 * gate during 4-way; a MFP-required AP will reject
-			 * an assoc that only advertises MFP_CAPABLE.
+			 * Find the RSN capabilities and map MFPR (0x0040) to
+			 * BWFM_MFP_REQUIRED and MFPC (0x0080) to
+			 * BWFM_MFP_CAPABLE.  Layout: tag(1) len(1) ver(2)
+			 * group(4) pcnt(2) pcs(4*pcnt) akmcnt(2) akm(4*akmcnt)
+			 * caps(2).  An MFP-required AP refuses a station
+			 * offering only MFP capable.
 			 */
 			if (rsn_ie_len >= 10) {
 				size_t pcnt = rsn_ie[8] |
@@ -3289,16 +2949,9 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 					    ((size_t)rsn_ie[off + 1] << 8);
 					size_t ai;
 					/*
-					 * Scan the AKM list for AKM=18 (OWE,
-					 * RFC 8110).  BCM43602 fw v7.35.177.61
-					 * predates RFC 8110 and has no OWE
-					 * support; if userspace tries to join
-					 * an OWE-only network the fw would
-					 * either reject the AKM or silently
-					 * fall back to open (unencrypted).
-					 * Log it here so the failure mode is
-					 * discoverable in dmesg instead of a
-					 * mystery post-assoc data-plane silence.
+					 * AKM 18 is OWE (RFC 8110).  BCM43602
+					 * fw 7.35.177.61 has no OWE support;
+					 * log it so a failed join is explained.
 					 */
 					for (ai = 0; ai < akmcnt &&
 					    off + 2 + 4 * (ai + 1) <=
@@ -3349,10 +3002,9 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 			rsn_ie_len = sizeof(wpa2_psk_ccmp_rsn_ie);
 		}
 		/*
-		 * WPA3-SAE (AKM 00-0f-ac-8): with firmware cap "sae_ext"
-		 * the firmware asks wpa_supplicant to run SAE once the
-		 * join reaches authentication (BWFM_E_EXT_AUTH_REQ).
-		 * SAE requires MFP, so force REQUIRED.
+		 * WPA3-SAE (AKM 8): with firmware cap "sae_ext" the firmware
+		 * asks wpa_supplicant to run SAE (BWFM_E_EXT_AUTH_REQ).  SAE
+		 * requires MFP.
 		 */
 		sc->sc_sae_join = (akm_sel == 8);
 		if (sc->sc_sae_join && !sc->sc_ext_sae)
@@ -3386,9 +3038,8 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	}
 
 	/*
-	 * Use the BWFM_C_SET_AUTH dcmd (cmd 22) for auth, NOT the "auth"
-	 * iovar: the chip-supplicant path (bwfm_join_wpa2_raw) succeeds
-	 * with the dcmd form.
+	 * Set auth with the BWFM_C_SET_AUTH dcmd (22), not the "auth" iovar, as
+	 * the firmware-supplicant path does.
 	 */
 	/*
 	 * SAE authentication is auth type 3, as Linux brcmf_set_auth_type;
@@ -3400,22 +3051,16 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	    bwfm_dcmd_set(sc, BWFM_C_SET_AUTH, &v, sizeof(v)));
 
 	/*
-	 * Linux brcmfmac writes wpa_auth TWICE around wsec/mfp:
-	 *   1) 0xc0 = WPA2_UNSPEC | WPA2_PSK  (set_wpa_version)
-	 *   2) 0x80 = WPA2_PSK                (set_key_mgmt, after mfp)
-	 * The first pass seems to prep the fw's MFP state machine: see
-	 * the on-air trace of an identical BCM43602 + fw v7.35.177.61
-	 * on Linux brcmfmac connecting to an MFP-capable AP
-	 * (docs/LINUX_MFP_IOVAR_TRACE.md).  Without
-	 * the first pass, SET_SSID / bsscfg:join returns FAIL(1) when
-	 * the mfp iovar is nonzero.
+	 * Write wpa_auth twice, as Linux does: 0xc0 (WPA2_UNSPEC | WPA2_PSK)
+	 * first, the chosen AKM after mfp.  Without the first write the join
+	 * fails with FAIL(1) when mfp is nonzero (BCM43602 fw 7.35.177.61,
+	 * docs/LINUX_MFP_IOVAR_TRACE.md).
 	 */
 	if (sc->sc_sae_join) {
 		/*
-		 * WPA3-SAE (fw offload).  Fw runs the SAE exchange, derives
-		 * the PMK, and hands us LINK-up with fw's own supplicant.
-		 * SET_WSEC_PMK below carries the plaintext password with
-		 * PASSPHRASE flag, same shape as WPA2, different AKM.
+		 * WPA3-SAE offload: the firmware runs SAE and its own
+		 * supplicant.  SET_WSEC_PMK below carries the password with the
+		 * PASSPHRASE flag.
 		 */
 		v = htole32(BWFM_WPA_AUTH_WPA3_SAE_PSK);
 		HOSTEAP_RC("wpa_auth=0x40000(SAE)",
@@ -3469,20 +3114,16 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 		    bwfm_iovar_set(sc, "wpa_auth", &v, sizeof(v)));
 	}
 
-	/*
-	 * UP before the join dispatch.  Chip must be UP for the join
-	 * state machine to start AUTH.
-	 */
+	/* The WLC must be up for the join to start AUTH. */
 	v = htole32(1);
 	(void)bwfm_dcmd_set(sc, BWFM_C_UP, &v, sizeof(v));
 	atomic_store_bool(&sc->sc_wlc_up, true);
 	device_printf(sc->sc_dev, "host-EAPOL: UP\n");
 
 	/*
-	 * Push the PMK / passphrase to fw via the 132-byte SAE-capable
-	 * form of SET_WSEC_PMK.  Linux pushes the PMK only for
-	 * firmware-supplicant joins (FWSUP_PSK / SAE); we push it here as
-	 * well, empirically.  The 4-way still runs in userspace either way.
+	 * Push the PMK or passphrase with the 132-byte SET_WSEC_PMK.  Linux
+	 * does this only for firmware-supplicant joins; it is sent here too
+	 * because testing showed it helps.  The 4-way still runs in userspace.
 	 */
 	/* With SAE the PMK comes out of the SAE exchange instead. */
 	if (atomic_load_bool(&sc->sc_wpa_pmk_raw_set) && !sc->sc_sae_join) {
@@ -3500,11 +3141,9 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	}
 
 	/*
-	 * join_pref: prefer 5GHz by RSSI boost + fall through to RSSI.
-	 * Matches Linux brcmf_c_set_joinpref_default (called during
-	 * connect via brcmf_set_join_pref, then the default path).  Not strictly
-	 * required for association but fw expects to see it before
-	 * bsscfg:join for MFP-negotiated joins.
+	 * join_pref: 5 GHz RSSI boost, then RSSI (Linux
+	 * brcmf_c_set_joinpref_default).  The firmware expects it before
+	 * bsscfg:join for MFP joins.
 	 */
 	{
 		struct bwfm_join_pref_params jp[2];
@@ -3531,11 +3170,9 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 #undef HOSTEAP_RC
 
 	/*
-	 * Prefer the "join" iovar (bsscfg:join) on recent fw.  Bundles
-	 * scan params + an explicit chanspec_list so the chip parks the
-	 * radio on the target channel before issuing AUTH.  Plain
-	 * BWFM_C_SET_SSID can leave the chip never reaching AUTH on
-	 * BCM43455 fw 7.45.x when no chanspec is known.
+	 * Join with the "join" iovar (bsscfg:join), which carries the target
+	 * chanspec so the chip tunes there before AUTH.  Plain SET_SSID can
+	 * stall before AUTH on BCM43455 fw 7.45.x when no chanspec is known.
 	 */
 	/*
 	 * ni_chan can be IEEE80211_CHAN_ANYC, net80211's (void *)0xffff
@@ -3544,10 +3181,8 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	chan = (ni->ni_chan != NULL && ni->ni_chan != IEEE80211_CHAN_ANYC &&
 	    ni->ni_chan->ic_ieee != 0) ? ni->ni_chan->ic_ieee : 0;
 	/*
-	 * Always supply chanspec: NEVER send chanspec_num=0 to
-	 * bsscfg:join.  Prefer fw-cached value from last ESCAN_RESULT
-	 * (captures AP's real BW + sideband); fall back to computed BW20
-	 * from ni->ni_chan as last resort.
+	 * Always pass a chanspec to bsscfg:join: the cached one from the last
+	 * ESCAN_RESULT (the AP's real width), else a 20 MHz one from ni_chan.
 	 */
 	chanspec = bwfm_lookup_bssid_chanspec(sc, ni->ni_bssid);
 	if (chanspec == 0 && chan != 0)
@@ -3560,26 +3195,11 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	ejp.scan.home_time = htole32((uint32_t)-1);
 	memcpy(ejp.assoc.bssid, ni->ni_bssid, 6);
 	/*
-	 * Variable-length tail:
-	 *   base = offsetof(ext_join_params, assoc) +
-	 *          offsetof(assoc_params, chanspec_list)
-	 *   if (chan)   tail += sizeof(u16);
-	 * Sending the full struct with a trailing zero chanspec_list[0]
-	 * leaves chanspec_num=0 BUT chanspec_list non-zero, which trips
-	 * the chip's "you told me 0 channels but here's 1" sanity check
-	 * and the iovar silently doesn't ack (ETIMEDOUT).  Cap len at
-	 * the chanspec_list offset when no channel.
-	 *
-	 * Join-time scan dwells:
-	 *   active_time  = 320 ms per channel
-	 *   passive_time = 400 ms per channel
-	 *   nprobes      = 320/20 = 16 probes per channel
-	 * These OVERRIDE the chip's idle SCAN_CHANNEL_TIME (40 ms from
-	 * preinit) ONLY during this single join attempt: the longer
-	 * window gives the chip room to RX the AP's probe-response +
-	 * TX the AUTH frame before the channel slot closes.  Sending
-	 * -1/-1/-1 lets the chip fall back to idle defaults, which on
-	 * this fw is too short to fit AUTH between dwells.
+	 * Without a channel, end the payload at chanspec_list: chanspec_num 0
+	 * with a trailing entry makes the firmware drop the iovar unanswered.
+	 * Join scan dwell: active 320 ms, passive 400 ms, 16 probes per
+	 * channel.  The 40 ms idle default (-1) is too short for AUTH on this
+	 * firmware.
 	 */
 	if (chanspec != 0) {
 		ejp.assoc.chanspec_num = htole32(1);
@@ -3609,18 +3229,11 @@ bwfm_join_wpa2_host_eapol(struct bwfm_softc *sc, struct ieee80211vap *vap,
 	    chan, chanspec, join_params_size);
 
 	/*
-	 * Join dispatch: use the "join" iovar (bsscfg:join) with the 70-byte
-	 * ext_join_params.  Linux brcmfmac tries this first during connect and
-	 * falls back to SET_SSID only if it fails, and the on-air trace on
-	 * identical BCM43602 + fw v7.35.177.61 confirms MFP-negotiated
-	 * associations only succeed via this path (SET_SSID dcmd 26 returns
-	 * FAIL(1) when mfp iovar is nonzero: see
-	 * docs/LINUX_MFP_IOVAR_TRACE.md).
-	 *
-	 * On BCM43455 fw 7.45.18, bsscfg:join hits AUTH status=5 (NO_ACK)
-	 * without the preceding SET_WSEC_PMK + join_pref + double-wpa_auth
-	 * sequence Linux uses; with the full sequence in place it is the
-	 * path the fw expects.
+	 * Join with bsscfg:join; Linux tries it first and falls back to
+	 * SET_SSID.  On BCM43602 fw 7.35.177.61 SET_SSID (26) returns FAIL(1)
+	 * when mfp is nonzero (docs/LINUX_MFP_IOVAR_TRACE.md).  On BCM43455 fw
+	 * 7.45.18 bsscfg:join gets AUTH status 5 (NO_ACK) unless SET_WSEC_PMK,
+	 * join_pref and the double wpa_auth come first.
 	 */
 	error = bwfm_iovar_set(sc, "join", &ejp, join_params_size);
 	device_printf(sc->sc_dev,
@@ -3659,16 +3272,9 @@ bwfm_assoc_task(void *arg, int pending __unused)
 	}
 
 	/*
-	 * Dispatch by intended security mode:
-	 *   - PSK staged via net.wlan.<n>.fullmac_pmk => in-firmware
-	 *     supplicant path (legacy / old fw).
-	 *   - net80211 vap has WPA flags set but no PSK staged =>
-	 *     host-EAPOL path (wpa_supplicant runs the 4-way).
-	 *   - Otherwise => open.
-	 *
-	 * vap->iv_flags WPA bits are set when ifconfig wlan0 wpa /
-	 * wpaakm psk / etc. is configured, or when wpa_supplicant
-	 * calls SIOCS80211_WPA.
+	 * Pick the join by security: a PMK staged in net.wlan.<n>.fullmac_pmk
+	 * uses the firmware supplicant; WPA flags on the vap (from ifconfig or
+	 * wpa_supplicant) without a PMK use host EAPOL; otherwise open.
 	 */
 	wpa_vap = (vap->iv_flags &
 	    (IEEE80211_F_WPA1 | IEEE80211_F_WPA2)) != 0;
@@ -3706,7 +3312,7 @@ bwfm_assoc_task(void *arg, int pending __unused)
 		    "assoc task: join dispatch rc=%d\n", error);
 }
 
-/* framework asks us to associate to a network */
+/* framework request: join a network */
 static int
 bwfm_fmop_assoc(struct ieee80211com *ic, const struct ieee80211_fmac_assoc *fa)
 {
@@ -3740,11 +3346,8 @@ bwfm_fmop_assoc(struct ieee80211com *ic, const struct ieee80211_fmac_assoc *fa)
 	}
 
 	/*
-	 * fmop_assoc runs under IEEE80211_LOCK in the framework's
-	 * newstate shim.  Defer the sleeping BCDC dcmd to a
-	 * taskqueue and return immediately; the firmware's later
-	 * LINK event is what fast-forwards net80211 to RUN via
-	 * ieee80211_fmac_link_up.
+	 * Called under IEEE80211_LOCK, so hand the sleeping join to a task.
+	 * The firmware's LINK event later moves net80211 to RUN.
 	 */
 	sc->sc_assoc_vap = vap;
 	(void)taskqueue_enqueue_timeout(taskqueue_thread, &sc->sc_assoc_task,
@@ -3753,14 +3356,10 @@ bwfm_fmop_assoc(struct ieee80211com *ic, const struct ieee80211_fmac_assoc *fa)
 }
 
 /*
- * Post-ASSOC handshake: issue the iovar GETs Linux issues from
- * brcmf_bss_connect_done (brcmf_get_assoc_ies, brcmf_update_bss_info) on the
- * SET_SSID-success linkup; we issue them on E_ASSOC instead.  On BCM43455 fw
- * 7.45.18 chip appears to tear down LINK reason=2 if host doesn't interact
- * within ~50-100ms of assoc-complete.  These GETs are cheap keepalives that
- * also populate assoc telemetry we can expose to userspace later.
- *
- * Runs on taskqueue_thread; safe to sleep in iovar_get.
+ * After association, read the association info as Linux does on link-up
+ * (brcmf_get_assoc_ies, brcmf_update_bss_info).  BCM43455 fw 7.45.18 seems to
+ * drop the link (reason 2) if the host is silent for about 50-100 ms after
+ * association.  Runs on taskqueue_thread.
  */
 static void
 bwfm_post_assoc_task(void *arg, int pending __unused)
@@ -3774,9 +3373,8 @@ bwfm_post_assoc_task(void *arg, int pending __unused)
 		return;
 
 	/*
-	 * BRCMF_C_GET_BSS_INFO: Linux (brcmf_update_bss_info) prefixes the
-	 * buffer with its __le32 size before the dcmd_get.  Without that
-	 * the chip returns -45 (BCME_IOCTL_ERROR).
+	 * GET_BSS_INFO wants the buffer size in its first word (Linux
+	 * brcmf_update_bss_info), or it fails with -45 (BCME_IOCTL_ERROR).
 	 */
 	memset(buf, 0, sizeof(buf));
 	*(uint32_t *)buf = htole32(sizeof(buf));
@@ -3802,18 +3400,10 @@ bwfm_post_assoc_task(void *arg, int pending __unused)
 	    "post-assoc: assoc_resp_ies rc=%d len=%zu\n", rc, len);
 
 	/*
-	 * wme_ac_sta: Linux brcmfmac reads this in brcmf_get_assoc_ies when
-	 * the association response carries IEs, on linkup.  Returns 4 x struct
-	 * edcf_acparam (16 bytes, one per BE/BK/VI/VO AC) that AP included in
-	 * its assoc-resp WMM Parameter Element.  On BCM43455 fw 7.45.18 the
-	 * chip appears to REQUIRE this GET to commit the WMM state internally:
-	 * without it, chip treats subsequent EAPOL/DATA frames as invalid
-	 * and self-tears down LINK reason=2 within milliseconds of ASSOC.
-	 *
-	 * Linux then feeds the result into brcmf_wifi_prioritize_acparams
-	 * to build the tid->AC map used by their TX classifier.  We don't
-	 * classify per-AC yet; getting the values is enough to keep the
-	 * chip's link machine happy.
+	 * wme_ac_sta returns the AP's 4 edcf_acparam entries (16 bytes,
+	 * BE/BK/VI/VO); Linux reads it on link-up.  BCM43455 fw 7.45.18 seems
+	 * to need this read to commit its WMM state, or the link drops (reason
+	 * 2) right after association.  The values are not used yet.
 	 */
 	len = sizeof(buf);
 	rc = bwfm_iovar_get(sc, "wme_ac_sta", buf, &len);
@@ -3835,16 +3425,10 @@ bwfm_disassoc_task(void *arg, int pending __unused)
 		return;
 
 	/*
-	 * Linux brcmf_cfg80211_disconnect (cfg80211.c:2595) sends a
-	 * 12-byte brcmf_scb_val_le payload to BWFM_C_DISASSOC (cmd 52):
-	 *   { __le32 reason; u8 bssid[6]; }
-	 * GCC pads to 12 bytes (2-byte alignment after bssid).  A bare
-	 * 4-byte zero payload is also accepted, but the 12-byte form is
-	 * what the fw expects.
-	 *
-	 * Reason code: pull from sc->sc_disassoc_reason if set by the
-	 * caller (fmop_disassoc stashes vap->iv_disassoc_reason), else
-	 * default to IEEE80211_REASON_AUTH_LEAVE (3).
+	 * WLC_DISASSOC (52) takes a 12-byte brcmf_scb_val_le { le32 reason; u8
+	 * bssid[6]; } with padding (Linux brcmf_cfg80211_disconnect).  The
+	 * reason is sc_disassoc_reason if set, else
+	 * IEEE80211_REASON_AUTH_LEAVE.
 	 */
 	memset(&sv, 0, sizeof(sv));
 	reason = atomic_swap_int(&sc->sc_disassoc_reason, 0);
@@ -3857,10 +3441,10 @@ bwfm_disassoc_task(void *arg, int pending __unused)
 	if (error != 0)
 		device_printf(sc->sc_dev, "disassoc task: WLC_DISASSOC rc=%d "
 		    "(reason=%u)\n", error, le32toh(sv.val));
-	BWFM_BUSY_CLEAR(&sc->sc_join_busy);	/* explicit operator-requested disassoc */
+	BWFM_BUSY_CLEAR(&sc->sc_join_busy);	/* operator request */
 }
 
-/* framework asks us to leave the network */
+/* framework request: leave the network */
 static int
 bwfm_fmop_disassoc(struct ieee80211com *ic, uint16_t reason)
 {
@@ -3868,22 +3452,16 @@ bwfm_fmop_disassoc(struct ieee80211com *ic, uint16_t reason)
 	time_t now;
 
 	/*
-	 * Skip the WLC_DISASSOC dcmd entirely when the chip already
-	 * reports link down.  Chip-initiated LINK-down events walk the
-	 * vap to INIT via fmac_link_down, which calls us again: sending
-	 * WLC_DISASSOC then is pure SDIO churn (chip is already at IDLE).
-	 * During AP retries the chip fires LINK-down every ~200 ms;
-	 * answering each with a WLC_DISASSOC + PMU wake wedges the SDIO
-	 * transport after 5-8 cycles.
+	 * Skip WLC_DISASSOC when the link is already down: the firmware is
+	 * idle.  While an AP retries, the firmware sends LINK down every 200
+	 * ms, and answering each one wedged SDIO after 5-8 cycles.
 	 */
 	if (!BWFM_LINK_UP(sc))
 		return (0);
 
 	/*
-	 * Cooldown gate mirroring fmop_assoc.  Even when
-	 * sc_link_up is set, wpa_supplicant can bounce us through
-	 * INIT/AUTH rapidly.  3 s matches assoc side; drop redundant
-	 * fires with rc=0 so the newstate walk still succeeds.
+	 * Drop repeats within BWFM_DISASSOC_MIN_INTERVAL_S and return 0 so the
+	 * state walk goes on.
 	 */
 #define	BWFM_DISASSOC_MIN_INTERVAL_S	3
 	now = time_uptime;
@@ -3897,14 +3475,9 @@ bwfm_fmop_disassoc(struct ieee80211com *ic, uint16_t reason)
 	sc->sc_last_disassoc_ts = now;
 
 	/*
-	 * fmop_disassoc runs under IEEE80211_LOCK in the framework's
-	 * newstate shim.  The BCDC dcmd sleeps over USB, so defer the
-	 * actual WLC_DISASSOC (52) to sc_disassoc_task on
-	 * taskqueue_thread.  Stash the reason for the task to include
-	 * in the 12-byte scb_val payload (Linux-canonical).  Chip walks
-	 * itself to IDLE and emits its own DISASSOC event which our
-	 * event handler forwards to ieee80211_fmac_link_down: so the
-	 * host-side state walk progresses regardless of dcmd timing.
+	 * Called under IEEE80211_LOCK, so defer WLC_DISASSOC to
+	 * sc_disassoc_task with the stashed reason.  The firmware's own
+	 * DISASSOC event moves net80211 down whatever the timing.
 	 */
 	atomic_store_int(&sc->sc_disassoc_reason, reason);
 	(void)taskqueue_enqueue(taskqueue_thread, &sc->sc_disassoc_task);
@@ -3931,10 +3504,9 @@ bwfm_eapol_sent(struct bwfm_softc *sc)
 }
 
 /*
- * Perform one deferred firmware key operation.  net80211 hands us key
- * installs and removals with its node lock held, but the firmware command
- * sleeps, so bwfm_fmop_set_key / bwfm_fmop_del_key only queue the work and
- * this task runs it here on taskqueue_thread, where sleeping is allowed.
+ * Run one deferred key operation.  net80211 calls set_key and del_key with its
+ * node lock held and the firmware command sleeps, so they queue the work for
+ * this task.
  */
 static void
 bwfm_key_task(void *arg, int pending __unused)
@@ -3953,11 +3525,9 @@ bwfm_key_task(void *arg, int pending __unused)
 			break;
 
 		/*
-		 * For a pairwise key, let any queued EAPOL frame reach the
-		 * air before the key goes in.  wpa_supplicant sends the final
-		 * handshake frame and the key back to back; if the firmware
-		 * had the key first, that frame would go out encrypted and the
-		 * AP would drop it.  The wait is as long as Linux's.
+		 * Before a pairwise key, let queued EAPOL reach the air:
+		 * wpa_supplicant sends message 4 and the key back to back, and
+		 * the AP drops an encrypted message 4.  Same wait as Linux.
 		 */
 		if (ko->ko_wait_eapol && sc->sc_bus_ops != NULL &&
 		    sc->sc_bus_ops->bs_wait_eapol_drain != NULL &&
@@ -3967,9 +3537,8 @@ bwfm_key_task(void *arg, int pending __unused)
 			    "950 ms\n");
 
 		/*
-		 * The chip still has to send that frame on the air.  Give it
-		 * sc_eapol_settle_ms from the last EAPOL write before the key
-		 * goes in.
+		 * Give the chip sc_eapol_settle_ms from the last EAPOL write to
+		 * send it.
 		 */
 		if (ko->ko_wait_eapol && sc->sc_eapol_settle_ms > 0) {
 			sbintime_t since, settle;
@@ -3989,9 +3558,8 @@ bwfm_key_task(void *arg, int pending __unused)
 			    "del_key (failure ignored)" : "set_key", rc);
 
 		/*
-		 * After a pairwise key, tell the chip's data path to start
-		 * passing this peer's frames.  (Linux sends the same command
-		 * when wpa_supplicant marks the peer authorized.)
+		 * After a pairwise key, authorize the peer's data path (Linux
+		 * does this when the peer is marked authorized).
 		 */
 		if (rc == 0 && ko->ko_authorize)
 			(void)bwfm_scb_authorize(sc, ko->ko_auth_mac);
@@ -4066,10 +3634,9 @@ bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 	    0xff, 0xff, 0xff, 0xff, 0xff, 0xff
 	};
 	/*
-	 * A group key goes in with a zero peer address, as Linux brcmfmac
-	 * does (brcmf_cfg80211_add_key, formerly brcmf_add_keyext, fills ea
-	 * only for a unicast peer).  The BCM43236's firmware rejects the
-	 * broadcast address with BCME_BADARG.
+	 * Group keys go in with a zero peer address, as Linux
+	 * brcmf_cfg80211_add_key.  The BCM43236 firmware refuses the broadcast
+	 * address with BCME_BADARG.
 	 */
 	static const uint8_t group_ea[6] = { 0 };
 
@@ -4082,19 +3649,16 @@ bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 	}
 
 	/*
-	 * Pull the peer BSSID off the first STA vap.  bwfm rejects
-	 * multi-vap configurations in bwfm_vap_create so this is
-	 * unambiguous; if no vap exists yet the broadcast EA is the
-	 * safe default for a group key install.
+	 * Peer BSSID from the first STA vap (bwfm_vap_create allows one).  With
+	 * no vap, use the broadcast address.
 	 */
 	vap = TAILQ_FIRST(&ic->ic_vaps);
 
 	slot = bwfm_group_slot(ic, k);
 	if (slot < 0) {
 		/*
-		 * Pairwise key: the peer's address and no flags.  Drain
-		 * EAPOL first, and afterwards authorize the peer's data path
-		 * (both done by bwfm_key_task).
+		 * Pairwise key: peer address, no flags.  bwfm_key_task drains
+		 * EAPOL first and authorizes the peer after.
 		 */
 		if (vap != NULL && vap->iv_opmode == IEEE80211_M_HOSTAP) {
 			/* an access point keys each station by its address */
@@ -4111,12 +3675,10 @@ bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 	}
 
 	/*
-	 * Group key: BWFM_WSEC_PRIMARY_KEY and a zero address.  The flag
-	 * belongs to the group key, not the pairwise one, as in OpenBSD
-	 * bwfm_set_key_cb (set only when !ext_key) and Linux
-	 * brcmf_cfg80211_add_key.  With it on the pairwise key instead,
-	 * the BCM43455's 7.45 firmware sends unicast frames the AP cannot
-	 * use, while broadcast and EAPOL still pass.
+	 * Group key: BWFM_WSEC_PRIMARY_KEY and a zero address (OpenBSD
+	 * bwfm_set_key_cb, Linux brcmf_cfg80211_add_key).  With the flag on the
+	 * pairwise key, BCM43455 fw 7.45 sends unicast frames the AP cannot
+	 * use.
 	 */
 	flags = BWFM_WSEC_PRIMARY_KEY;
 	if (algo == BWFM_CRYPTO_ALGO_TKIP) {
@@ -4124,15 +3686,10 @@ bwfm_fmop_set_key(struct ieee80211com *ic, const struct ieee80211_key *k)
 		int rc;
 
 		/*
-		 * A TKIP key is 32 bytes on the chip: the 16-byte key and
-		 * both Michael MIC keys.  net80211 counts only the 16 in
-		 * wk_keylen and keeps the MIC keys after them, TX then RX
-		 * from this station's side; the firmware wants RX first,
-		 * as Linux brcmfmac (brcmf_cfg80211_add_key) swaps them for a
-		 * station.  Sending only 16 bytes gets rc=5 and no group key,
-		 * and with a TKIP group cipher no broadcast traffic passes.
-		 * An access point sends with the group key, so its TX key
-		 * comes first and Linux leaves the order alone there.
+		 * TKIP is 32 bytes on the chip: the key, then both MIC keys.
+		 * net80211 keeps TX MIC then RX MIC; a station must send RX
+		 * first (Linux brcmf_cfg80211_add_key swaps them), an AP keeps
+		 * the order.  Only 16 bytes gets rc 5 and no group key.
 		 */
 		memcpy(tk, k->wk_key, 16);
 		if (vap != NULL && vap->iv_opmode == IEEE80211_M_HOSTAP) {
@@ -4248,14 +3805,11 @@ bwfm_fmop_set_pmk(struct ieee80211com *ic, const uint8_t *pmk, size_t len)
 }
 
 /*
- * Access point.  The firmware runs the BSS: beacons, probe responses,
- * authentication and association, station ageing.  The host configures
- * it here and hears about stations through the *_IND events; hostapd
- * runs the WPA handshake over EAPOL frames, as wpa_supplicant does for
- * a station.  The sequence is OpenBSD's bwfm_hostap and Linux
- * brcmf_cfg80211_start_ap without multiple BSSes: AP mode can only be
- * switched with the radio down, the channel and security go in before
- * WLC_UP, and the SSID (with a broadcast BSSID) starts the BSS.
+ * Access point.  The firmware runs the BSS (beacons, probe responses, auth,
+ * association, ageing); hostapd runs the WPA handshake over EAPOL.  Sequence as
+ * OpenBSD bwfm_hostap and Linux brcmf_cfg80211_start_ap, single BSS: switch AP
+ * mode with the radio down, set channel and security before WLC_UP, then the
+ * SSID starts the BSS.
  */
 static int
 bwfm_dcmd_set_int(struct bwfm_softc *sc, uint32_t cmd, uint32_t val)
@@ -4367,10 +3921,10 @@ bwfm_fmop_start_ap(struct ieee80211com *ic, const struct ieee80211_fmac_ap *ap)
 		if (ap->fp_rsncaps & IEEE80211_FMAC_RSNCAP_MFPR) {
 			mfp = BWFM_MFP_REQUIRED;
 			/*
-			 * As Linux brcmf_configure_wpaie: the firmware puts
-			 * a SHA256 suite in its RSN element only alongside
-			 * the plain one; with PSK_SHA256 alone the beacon
-			 * carries no key management suite at all.
+			 * As Linux brcmf_configure_wpaie: the firmware puts a
+			 * SHA256 suite in its RSN element only next to the
+			 * plain one; PSK_SHA256 alone leaves the beacon with no
+			 * AKM.
 			 */
 			if (wpa_auth & BWFM_WPA_AUTH_WPA2_PSK_SHA256)
 				wpa_auth |= BWFM_WPA_AUTH_WPA2_PSK;
@@ -4397,12 +3951,10 @@ bwfm_fmop_start_ap(struct ieee80211com *ic, const struct ieee80211_fmac_ap *ap)
 	chanspec = bwfm_ap_chanspec(sc, ap);
 
 	/*
-	 * As Linux brcmf_configure_wpaie does for an access point: keep
-	 * WME on when the RSN element announces the WMM replay counters,
-	 * and with MFP give the firmware the group management cipher
-	 * ("bip", the 4-byte suite).  The 43602 takes bip only while the
-	 * radio is up and mfp only while it is down, so bip goes here,
-	 * before WLC_DOWN, and the rest of the security after it.
+	 * As Linux brcmf_configure_wpaie for an AP: keep WME on when the RSN
+	 * element has WMM replay counters, and with MFP set "bip".  The 43602
+	 * takes bip only with the radio up and mfp only with it down, so bip
+	 * goes before WLC_DOWN.
 	 */
 	if (ap->fp_wpa & 2)
 		(void)bwfm_iovar_set_int(sc, "wme_bss_disable",
@@ -4477,11 +4029,9 @@ bwfm_fmop_start_ap(struct ieee80211com *ic, const struct ieee80211_fmac_ap *ap)
 	(void)bwfm_iovar_set_int(sc, "closednet", ap->fp_hidden ? 1 : 0);
 	atomic_store_bool(&sc->sc_ap_up, true);
 	/*
-	 * The firmware writes its own RSN element into the beacon, with 16
-	 * PTKSA replay counters since it runs WMM, and stations compare it
-	 * with hostapd's copy in handshake message 3.  hostapd advertises
-	 * 16 only with wmm_enabled=1; otherwise every station gives up
-	 * with "IE in 3/4 msg does not match" and reason 17.
+	 * The firmware's beacon RSN element has 16 PTKSA replay counters (it
+	 * runs WMM).  hostapd advertises 16 only with wmm_enabled=1, or
+	 * stations fail message 3 with reason 17.
 	 */
 	if ((ap->fp_wpa & 2) != 0 && ap->fp_ielen != 0 &&
 	    (ap->fp_rsncaps & 0x000c) != 0x000c)
@@ -4554,13 +4104,10 @@ bwfm_fmop_sta_deauth(struct ieee80211com *ic, const uint8_t mac[6],
 }
 
 /*
- * How long the firmware has heard nothing from a station of our access
- * point: the "sta_info" iovar with the station's address as its
- * parameter, as Linux brcmfmac's brcmf_cfg80211_get_station reads it
- * for hostapd.  The reply is struct brcmf_sta_info_le, which is not
- * packed: ver, len, cap (2 bytes each, then 2 of padding), flags at 8,
- * idle in seconds at 12 and the station's address at 16.  The address
- * must come back as asked, or the layout is not the one expected.
+ * Seconds since the firmware last heard a station of this AP: "sta_info" with
+ * the station's address (Linux brcmf_cfg80211_get_station).  The reply is
+ * brcmf_sta_info_le, not packed: ver, len, cap (2 bytes each, 2 pad), flags at
+ * 8, idle at 12, address at 16.  The address must come back as asked.
  */
 #define	BWFM_STA_INFO_IDLE	12
 #define	BWFM_STA_INFO_EA	16
@@ -4588,10 +4135,8 @@ bwfm_fmop_sta_idle(struct ieee80211com *ic, const uint8_t mac[6],
 }
 
 /*
- * Firmware events while we are an access point.  Stations come and go
- * through the *_IND events, which carry the station's address, and for
- * (re)association its request's elements.  Returns true when the event
- * was an AP event and is dealt with.
+ * Firmware events in AP mode.  Stations come and go via the *_IND events;
+ * (re)association ones carry the request's elements.  Returns true if handled.
  */
 static bool
 bwfm_handle_ap_event(struct bwfm_softc *sc, const struct bwfm_event_msg *emsg,
@@ -4639,11 +4184,10 @@ bwfm_handle_ap_event(struct bwfm_softc *sc, const struct bwfm_event_msg *emsg,
 }
 
 /*
- * External SAE, as Linux brcmfmac does it with firmware cap "sae_ext"
- * (raspberrypi/linux "brcmfmac: Add sae_ext WPA3 support"): the host's
- * Authentication frames go to the firmware through "mgmt_frame", which
- * wants the frame body without its 24-byte header, and the outcome
- * through "auth_status", after which the firmware associates.
+ * External SAE with firmware cap "sae_ext" (raspberrypi/linux "brcmfmac: Add
+ * sae_ext WPA3 support"): host Authentication frames go through "mgmt_frame"
+ * without the 24-byte header, the result through "auth_status", then the
+ * firmware associates.
  */
 static int
 bwfm_fmop_mgmt_tx(struct ieee80211com *ic, const uint8_t *frame, size_t len,
@@ -4844,9 +4388,8 @@ bwfm_attach(struct bwfm_softc *sc)
 	struct ieee80211com *ic;
 
 	/*
-	 * Mutexes + ctl_pending TAILQ are owned by the transport attach,
-	 * so they survive a failure after kproc_create.  Re-initing them
-	 * here would clobber pointers the ctlrx thread is already using.
+	 * The transport attach owns the mutexes and ctl_pending list; its ctlrx
+	 * thread may already be using them.
 	 */
 	TASK_INIT(&sc->sc_scan_done_task, 0, bwfm_scan_done_task, sc);
 	TASK_INIT(&sc->sc_link_task, 0, bwfm_link_task, sc);
@@ -4875,11 +4418,8 @@ bwfm_attach(struct bwfm_softc *sc)
 	    IEEE80211_C_WPA;
 
 	/*
-	 * Advertise the WPA2 ciphers we can install on the chip via
-	 * the "wsec_key" iovar.  This lets userspace wpa_supplicant negotiate
-	 * RSN with WPA2-PSK + CCMP and then call iv_key_set with these key
-	 * types.  TKIP is added too because some legacy APs require it for the
-	 * GTK even when CCMP is the pairwise cipher.
+	 * Ciphers the chip takes through "wsec_key".  TKIP is for older APs
+	 * that use it for the GTK.
 	 */
 	ic->ic_cryptocaps =
 	    IEEE80211_CRYPTO_AES_CCM |
@@ -4939,11 +4479,9 @@ bwfm_attach(struct bwfm_softc *sc)
 	ic->ic_update_mcast = bwfm_update_mcast;
 
 	/*
-	 * Attach the FullMAC framework last, once the ic methods are set:
-	 * it takes over ic_scan_start / ic_scan_end and wraps
-	 * ic_vap_create, so each vap gets the framework's shims and
-	 * defaults.  Its ops are bwfm_fmops minus what the transport
-	 * cannot do.
+	 * Attach the FullMAC framework last: it takes over ic_scan_start/end
+	 * and wraps ic_vap_create.  Its ops are bwfm_fmops minus what the
+	 * transport cannot do.
 	 */
 	sc->sc_fmops = bwfm_fmops;
 	if (sc->sc_bus_ops->bs_no_powersave)
@@ -4965,10 +4503,8 @@ bwfm_attach(struct bwfm_softc *sc)
 		device_printf(sc->sc_dev, "FullMAC framework attach failed\n");
 
 	/*
-	 * Tell devd the device is ready for a vap.  The firmware can come up
-	 * after rc's netif has already created the wlans_<dev> interfaces,
-	 * or the device can be plugged in later; etc/devd/bwfm.conf creates
-	 * them on this event.
+	 * Tell devd the device is ready for a vap; etc/devd/bwfm.conf creates
+	 * the wlans_<dev> interfaces, which rc's netif may have passed by now.
 	 */
 	devctl_notify("BWFM", device_get_nameunit(sc->sc_dev), "ATTACH", NULL);
 
@@ -4976,14 +4512,9 @@ bwfm_attach(struct bwfm_softc *sc)
 }
 
 /*
- * Look up the BSS we just joined in net80211's scan cache and call
- * ieee80211_sta_join with it.  sta_join sets ic_curchan + builds an
- * iv_bss node + transitions vap state, which is exactly the
- * scaffolding our deferred link task needs before it can call
- * ieee80211_new_state(RUN) without NULL-derefing in sync_curchan.
- *
- * The scan cache must be populated for this to work: the caller is
- * expected to have run a scan first.
+ * Join the given BSS from net80211's scan cache with ieee80211_sta_join, which
+ * sets ic_curchan and iv_bss so the link task can move to RUN.  Needs a scan
+ * first.
  */
 struct bwfm_mlme_lookup {
 	const uint8_t			*bssid;
@@ -5010,12 +4541,9 @@ bwfm_mlme_iter(void *arg, const struct ieee80211_scan_entry *se)
 			return;
 	}
 	/*
-	 * Copy the entry, but give the copy its own IE buffer.  The struct
-	 * copy shares se_ies.data with the scan entry; ieee80211_ies_init
-	 * would reuse that buffer (same length) and ieee80211_ies_cleanup in
-	 * bwfm_sta_join_from_cache would free it under the live entry, a
-	 * use-after-free that corrupts net80211's scan list.  net80211's own
-	 * mlmelookup clears the pointer first for the same reason.
+	 * Give the copy its own IE buffer: the struct copy shares se_ies.data
+	 * with the scan entry, and freeing it later would free the live entry's
+	 * buffer.  net80211's mlmelookup does the same.
 	 */
 	l->se = *se;
 	l->se.se_ies.data = NULL;
@@ -5054,9 +4582,8 @@ bwfm_sta_join_from_cache(struct bwfm_softc *sc)
 		return (ENOENT);
 	}
 	/*
-	 * No join on a vap that is down: it would swap iv_bss and the
-	 * channel for a move to AUTH that fmac_newstate refuses.  The com
-	 * lock keeps a down from landing between the check and the join.
+	 * No join on a down vap.  The com lock keeps a down from landing
+	 * between check and join.
 	 */
 	IEEE80211_LOCK(&sc->sc_ic);
 	if (sc->sc_ic.ic_nrunning == 0) {
@@ -5078,32 +4605,14 @@ bwfm_sta_join_from_cache(struct bwfm_softc *sc)
 }
 
 /*
- * Bring the firmware to the operating point net80211 expects.  Order:
- *   BWFM_C_UP            - data plane up
- *   event_msgs           - subscribe to the events the driver demuxes
- *   country = "US"       - regulatory domain (most blobs refuse to scan
- *                          until country is programmed)
- *   sup_wpa = 0          - host-side EAPOL mode for fresh credentials
- *
- * Called from each transport's attach once the BCDC path is alive.
- * All errors are non-fatal; the transport logs them and continues.
+ * Firmware setup after attach: BWFM_C_UP, event_msgs, country "US" (most
+ * firmware will not scan without one), sup_wpa=0.  Errors are not fatal.
  */
 /*
- * CLM (Country Locale Matrix) blob upload via the "clmload" iovar.
- *
- * Mirrors Linux brcmf_c_process_clm_blob + brcmf_c_download_blob.  The
- * BCM43455 chip's TX is restricted to a small default set without this
- * regulatory blob: the chip reports PROBERESP_MSG from the AP but never
- * transmits an AUTH frame, because its regulatory data forbids the
- * operation on the target channel.
- *
- * Walks the blob in MAX_CHUNK_LEN-sized chunks; each chunk wraps the
- * payload in struct bwfm_dload_data and sends via iovar_set("clmload").
- * First chunk has DL_BEGIN, last has DL_END (both set if the whole blob
- * fits in one chunk).
- *
- * fwname comes from the per-chip table; the blob registers as
- * "<fwname>.clm_blob" (see sys/modules/brcmfmac43455_fw/Makefile).
+ * Upload the CLM (Country Locale Matrix) blob with "clmload", as Linux
+ * brcmf_c_process_clm_blob.  Without it the BCM43455 hears the AP but never
+ * sends AUTH.  Sent in MAX_CHUNK_LEN chunks of struct bwfm_dload_data, the
+ * first with DL_BEGIN, the last with DL_END.  The blob is "<fwname>.clm_blob".
  */
 static int
 bwfm_upload_clm_blob(struct bwfm_softc *sc, const char *fwname)
@@ -5178,11 +4687,8 @@ bwfm_regulatory_init(struct bwfm_softc *sc)
 	int error;
 
 	/*
-	 * The blob is named after sc_fw_basename, set by the transport at
-	 * attach time (SDIO: brcmfmac<n>-sdio; USB: brcmfmac<n>b).
-	 * Skipping when the basename is empty is non-fatal: the 2011 BCM43236
-	 * blob ships without a CLM and chips with working defaults scan
-	 * + AUTH without one.
+	 * The blob name comes from sc_fw_basename, set by the transport.  No
+	 * basename is fine: the BCM43236 firmware has no CLM.
 	 */
 	if (sc->sc_fw_basename[0] != '\0')
 		(void)bwfm_upload_clm_blob(sc, sc->sc_fw_basename);
@@ -5253,13 +4759,10 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	}
 
 	/*
-	 * Probe the sup_wpa iovar.  We prefer host-side EAPOL at
-	 * bringup (sup_wpa=0), but some fw revisions reject the set
-	 * (BCM43455 fw 7.45.x returns -23, BCME_UNSUPPORTED: that build
-	 * has no in-firmware supplicant).  If the set fails, try a get.  If the iovar
-	 * exists, we can toggle it at join time.  If the get also fails,
-	 * the fw lacks the iovar entirely and only host-side EAPOL works.  Record the
-	 * observed state in sc_sup_wpa_ok / sc_sup_wpa_current.
+	 * Probe sup_wpa: try setting 0 (host EAPOL), then a get.  BCM43455 fw
+	 * 7.45.x refuses the set with BCME_UNSUPPORTED (no firmware
+	 * supplicant).  If the get also fails, only host EAPOL works.  The
+	 * result goes in sc_sup_wpa_ok and sc_sup_wpa_current.
 	 */
 	v = htole32(0);
 	error = bwfm_iovar_set(sc, "sup_wpa", &v, sizeof(v));
@@ -5293,61 +4796,35 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	}
 
 	/*
-	 * Hardening for the 2011 BCM43236 blob.  Only the iovars the
-	 * firmware actually accepts go here; tdls/wps iovars are absent
-	 * from this firmware revision (Cypress added them later) and
-	 * p2p_disc rejects a uint32 write: its argument shape is
-	 * undocumented for this blob, so leave it to manual probing via
-	 * dev.bwfm.<n>.iovar_set.  See SECURITY.md for the CVE backlog
-	 * this firmware predates.
-	 *
-	 *   mpc=0        - radio stays on; closes the RX-window-gone
-	 *                  class of attacks at the cost of more power
-	 *
-	 * roam_off=1 would close the on-chip beacon-parser surface too,
-	 * but breaks joins; see below.
+	 * Hardening for the 2011 BCM43236 firmware, using only iovars it
+	 * accepts: it lacks tdls and wps, and p2p_disc refuses a uint32 write.
+	 * mpc=0 keeps the radio on.  roam_off=1 would break joins (below).  See
+	 * SECURITY.md.
 	 */
 	v = htole32(0);
 	error = bwfm_iovar_set(sc, "mpc", &v, sizeof(v));
 	device_printf(sc->sc_dev, "harden mpc=0 rc=%d\n", error);
 	/*
-	 * mfp=0 (MFP_NONE).  Chip-default on BCM43455 fw 7.45.98 is
-	 * mfp=1 (MFP_CAPABLE), which makes the chip advertise PMF in
-	 * its assoc-req IEs and refuse to associate to a non-PMF AP.
-	 * For a vanilla WPA2-PSK/CCMP target (hostapd's default, no
-	 * ieee80211w) the chip emits SET_SSID rc=0 then silently
-	 * never fires AUTH because PMF can't be negotiated.  Set
-	 * MFP_NONE at attach so any join path (open or WPA2)
-	 * lands cleanly.  bwfm_join_wpa2_host_eapol sets mfp again
-	 * per join, from the RSN IE.
+	 * mfp=0.  BCM43455 fw 7.45.98 defaults to MFP capable and then never
+	 * sends AUTH to a non-PMF WPA2 AP.  bwfm_join_wpa2_host_eapol sets mfp
+	 * per join.
 	 */
 	v = htole32(0);
 	error = bwfm_iovar_set(sc, "mfp", &v, sizeof(v));
 	device_printf(sc->sc_dev, "harden mfp=0 rc=%d\n", error);
 
 	/*
-	 * Power management.  Chip default may be PM_MAX (1) = aggressive
-	 * doze-between-beacons.  In PM_MAX the chip's PS state machine can hold
-	 * TX queues during the doze window, killing the on-air AUTH-frame TX
-	 * window during a join.  Linux's brcmf_config_dongle defaults to
-	 * PM_FAST (2), or PM_OFF when power save is disabled: wake briefly
-	 * between beacons but never doze through AUTH.  We pick PM_OFF (0) =
-	 * always-awake at attach: best for debug + initial join, and Linux's
-	 * tested PM_FAST path can be enabled later via iovar_set.
-	 *
-	 *   PM_OFF  = 0  always awake
-	 *   PM_MAX  = 1  max power save (chip default suspect)
-	 *   PM_FAST = 2  fast power save (Linux default)
+	 * PM_OFF (0) at attach.  The chip may default to PM_MAX (1), which can
+	 * hold TX while dozing and miss the AUTH window.  Linux uses PM_FAST
+	 * (2), which the power save setting selects.
 	 */
 	v = htole32(0);	/* PM_OFF */
 	error = bwfm_dcmd_set(sc, BWFM_C_SET_PM, &v, sizeof(v));
 	device_printf(sc->sc_dev, "BWFM_C_SET_PM=PM_OFF rc=%d\n", error);
 
 	/*
-	 * Beacon timeout = 4 (Linux BRCMF_DEFAULT_BCN_TIMEOUT_ROAM_OFF).
-	 * Time in seconds before chip declares the AP gone if no beacon
-	 * RXed.  Default may be 2 which is aggressive: if AP misses a
-	 * couple of beacons during 4-way the chip self-disassocs.
+	 * Beacon timeout 4 s (Linux BRCMF_DEFAULT_BCN_TIMEOUT_ROAM_OFF); a
+	 * shorter one can lose the AP during the 4-way.
 	 */
 	v = htole32(4);
 	error = bwfm_iovar_set(sc, "bcn_timeout", &v, sizeof(v));
@@ -5359,30 +4836,20 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	}
 	(void)bwfm_apply_roam(sc);
 
-	/*
-	 * Frameburst on: Linux's brcmf_config_dongle sets this for
-	 * higher A-MPDU throughput.  Harmless if chip already enables it.
-	 */
+	/* Frameburst on, as Linux brcmf_config_dongle. */
 	v = htole32(1);
 	error = bwfm_dcmd_set(sc, BWFM_C_SET_FAKEFRAG, &v, sizeof(v));
 	device_printf(sc->sc_dev, "BWFM_C_SET_FAKEFRAG=1 rc=%d\n", error);
 
 	/*
-	 * Scan dwell and txbf are left at the chip defaults: setting
-	 * either stops AUTH events from firing on BCM43455 fw 7.45.x.
-	 * Linux sets these but the values it picks (SCAN_CHANNEL_TIME=
-	 * 40 ms) are too aggressive for this fw's join-scan path:
-	 * chip can't fit an AUTH window between dwells.
+	 * Scan dwell and txbf stay at chip defaults: setting them (Linux uses
+	 * SCAN_CHANNEL_TIME 40 ms) stops AUTH on BCM43455 fw 7.45.x.
 	 */
 
 	/*
-	 * roam_off=1 disables the chip's on-chip roaming AND its
-	 * pre-assoc beacon parser: which is exactly what consumes
-	 * beacons + probe responses during a join.  On BCM43455 fw
-	 * 7.45.98 with roam_off=1 set at attach, SET_SSID returns
-	 * rc=0 but the chip never emits AUTH/ASSOC because it can't
-	 * parse the AP's beacons to know when to fire.  Skip it; the
-	 * "hardening" trade isn't worth losing join.
+	 * roam_off=1 also disables the beacon parsing a join needs: on BCM43455
+	 * fw 7.45.98 SET_SSID returns 0 but AUTH never comes.  Leave roaming
+	 * on.
 	 */
 
 	device_printf(sc->sc_dev,
@@ -5396,8 +4863,8 @@ void
 bwfm_detach(struct bwfm_softc *sc)
 {
 	/*
-	 * Net80211 detach only.  Transport owns the mutex + ctl_pending
-	 * lifetime and tears them down after stopping its own threads.
+	 * net80211 detach only; the transport tears down the mutexes and
+	 * ctl_pending after its threads stop.
 	 */
 	if (BWFM_IC_UP(sc)) {
 		bwfm_rx_close(sc);
@@ -5419,7 +4886,7 @@ bwfm_detach(struct bwfm_softc *sc)
 	bwfm_wipe_secrets(sc);
 }
 
-/* start a driver kproc held, so detach can wait for it to leave our code */
+/* start a driver kproc held, so detach can wait for it to leave driver code */
 int
 bwfm_kproc_start(void (*func)(void *), void *arg, struct proc **pp,
     const char *name)
@@ -5456,31 +4923,11 @@ bwfm_kproc_wait(struct proc **pp)
 }
 
 /*
- * Common transport-teardown helper.  Called as the FIRST act of every
- * transport's detach path (SDIO, PCI, USB) and from attach-fail
- * cleanup.  Handles the state that every transport shares:
- *   1. sc_dying: gates future dcmds through ENXIO before any bus
- *      resource goes away.
- *   2. Wake every waiter parked in sc_ctl_pending so sleepers bail
- *      through the sc_dying check.
- *   3. Wait for sc_in_flight_dcmd to drain so no sleeper still owns
- *      &sc_ctl_mtx as its wchan when the caller destroys it.
- *   4. taskqueue_drain the scan-done and link tasks so no deferred
- *      work fires against freed state.
- *   5. ieee80211 ifdetach if attached: drains vaps and their locks.
- *
- * The transport still owns everything AFTER this returns:
- *   - stopping its transport-specific tasks/callouts/kprocs (SDIO
- *     watchdog callout+taskqueue, USB ctlrx_proc, PCI msgbuf reap)
- *   - unwinding its bus resources (BARs, xfers, F1/F2 disable)
- *   - the final mtx_destroy of sc_ctl_mtx / sc_mtx
- *
- * Idempotent w.r.t. sc_ctl_mtx: if the transport bailed before
- * mtx_init, we just flip sc_dying so any late-arriving dcmd fails.
- *
- * Skipping these steps leads to a callout firing after detach (the
- * SDIO watchdog), a sleeping dcmd waking on a destroyed mutex, or BARs
- * freed while the ic is still attached.
+ * Common transport teardown, run first in every detach and on attach failure.
+ * Sets sc_dying so new dcmds fail with ENXIO, wakes the sc_ctl_pending waiters,
+ * waits for sc_in_flight_dcmd to drain, drains the core tasks and detaches
+ * net80211.  The transport then stops its own threads and callouts, frees bus
+ * resources and destroys the mutexes.  Safe before sc_ctl_mtx is initialised.
  */
 void
 bwfm_transport_teardown(struct bwfm_softc *sc)
@@ -5506,11 +4953,8 @@ bwfm_transport_teardown(struct bwfm_softc *sc)
 
 post_ctl:
 	/*
-	 * Guard the task drains: transport attach can fail (goto fail)
-	 * before bwfm_attach() runs TASK_INIT, in which case the task
-	 * structs are zeroed memory and taskqueue_drain would be UB.
-	 * sc_tasks_inited is set at the end of the TASK_INIT sequence
-	 * in bwfm_attach.
+	 * A failed transport attach can get here before bwfm_attach's
+	 * TASK_INIT; sc_tasks_inited says the tasks exist.
 	 */
 	bwfm_rx_close(sc);
 	bwfm_drain_tasks(sc);

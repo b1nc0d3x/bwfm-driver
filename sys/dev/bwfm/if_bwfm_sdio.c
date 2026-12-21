@@ -3,34 +3,17 @@
  *
  * Copyright (c) 2026 Kyle Crenshaw <b1nc0d3x@gmail.com>
  *
- * Broadcom FullMAC SDIO transport glue for bwfm.  Targets the
- * BCM43xxx family the Raspberry Pi 4 carries on its internal SDIO
- * bus (BCM43430 / CYW43436 / BCM43455).
+ * Broadcom FullMAC SDIO transport for bwfm, for the BCM43430, CYW43436
+ * and BCM43455 on the Raspberry Pi 4.  Needs the kernel patch
+ * docs/patches/freebsd-15.1/01-mmc-sdio-function-driver.diff.
  *
- * Needs the kernel patch docs/patches/freebsd-15.1/
- * 01-mmc-sdio-function-driver.diff; COMPATIBILITY.md lists what each
- * bus needs.
+ * This driver attaches to SDIO function 1 (backplane).  Function 2 (the
+ * frame FIFO) is handled by the bwfm_sdio_f2 driver.  An autostart
+ * thread loads the firmware, releases the CR4 and calls bwfm_attach().
  *
- * Lifecycle:
- *   1. sdio0 enumerates I/O functions and creates one newbus child per
- *      function (sdio_func.c).  Each child carries manfid/prodid/class
- *      ivars exposed via SDIO_ACCESSOR().
- *   2. probe() matches on (manfid, prodid) being the Broadcom WLAN
- *      function (manfid=0x02d0, prodid in the BCM43xxx table) AND
- *      func_num == 1, the backplane function.  Function 2 is the
- *      WLAN frame FIFO, handled by the bwfm_sdio_f2 sibling driver;
- *      function 3, where present, is Bluetooth and not driven here.
- *   3. attach() captures the parent sdio bus and starts the autostart
- *      thread (hw.bwfm_sdio.autostart), which downloads the firmware,
- *      releases the CR4 and calls bwfm_attach() so net80211 can bind.
- *   4. detach() reverses everything (see bwfm_sdio_detach: the
- *      watchdog and taskqueues are drained, then the common teardown
- *      runs).
- *
- * The chip bring-up and firmware download sequences follow Linux
- * brcmfmac (sdio.c, bcmsdh.c, chip.c; Broadcom) and OpenBSD
- * sys/dev/sdmmc/if_bwfm_sdio.c (Patrick Wildt); the code was written
- * for this driver.
+ * Chip bring-up and firmware download follow Linux brcmfmac (sdio.c,
+ * bcmsdh.c, chip.c) and OpenBSD if_bwfm_sdio.c (Patrick Wildt); the
+ * code was written for this driver.
  */
 
 #include <sys/param.h>
@@ -72,14 +55,9 @@
 #include <dev/bwfm/bwfm_chip.h>
 
 /*
- * BCM43455 (CYW43455, rev 6) SOCRAM: 800 KB from ram_base 0x198000, so
- * RAM ends at 0x260000.  The size matters: the firmware looks for its
- * NVRAM at the end of RAM, and if it is placed short of the real end
- * the firmware runs without the board's radio settings (every AUTH is
- * NO_ACK).  Backplane reads succeed through 0x25fffc and fail at
- * 0x260000, and the firmware publishes its sdpcm_shared pointer in the
- * last word, 0x25fffc.  Linux brcmfmac sizes the same RAM from the CR4
- * bank registers and gets 0xC8000.
+ * BCM43455 SOCRAM: 800 KB from 0x198000, ending at 0x260000.  The
+ * firmware looks for NVRAM at the end of RAM and publishes its
+ * sdpcm_shared pointer in the last word, 0x25fffc.
  */
 #define	BWFM_43455_RAM_BASE	0x00198000u
 #define	BWFM_43455_RAM_SIZE	0x000c8000u
@@ -91,15 +69,8 @@
 struct bwfm_sdio_softc {
 	struct bwfm_softc	 bus_sc;	/* shared core state, first */
 	device_t		 sc_dev;	/* the sdio func1 child */
-	device_t		 sc_f2_dev;	/* sdio func2 child (SDPCM
-						 * data path); attached by
-						 * the bwfm_sdio_f2 sibling
-						 * driver via the global
-						 * registry below. NULL until
-						 * F2 attaches. */
-	struct bwfm_sdpcm_state	*sc_sdpcm;	/* SDPCM layer state.
-						 * NULL before
-						 * bwfm_sdpcm_init. */
+	device_t		 sc_f2_dev;	/* F2 child, or NULL */
+	struct bwfm_sdpcm_state	*sc_sdpcm;	/* NULL before sdpcm_init */
 	bool			 sc_f2_enabled;	/* CCCR.IOEn F2 set + IORx F2
 						 * confirmed by release_cr4
 						 * after fw is up. */
@@ -108,7 +79,6 @@ struct bwfm_sdio_softc {
 	uint16_t		 sc_prodid;
 	uint8_t			 sc_func_num;
 	uint8_t			 sc_func_class;
-	/* sc_f2_dev forward-decl above; published in bwfm_sdio_global_softc. */
 	uint16_t		 sc_blksize;
 	uint32_t		 sc_sbwad;	/* cached backplane window base */
 	struct sx		 sc_chip_sx;	/* serialises chip-side ops */
@@ -117,21 +87,16 @@ struct bwfm_sdio_softc {
 	bool			 sc_chip_ready;	/* CC core registered + caps probed */
 
 	/*
-	 * Per-sc event delivery queue.  SDPCM rx callback enqueues an
-	 * mbuf-wrapped raw EVENT body here; sc_event_rx_task drains it
-	 * on a dedicated kernel taskqueue thread and calls bwfm_rx_frame.
-	 * Mirrors Linux brcmfmac's event_worker pattern.
+	 * Firmware events: the SDPCM rx path queues them here and
+	 * sc_event_rx_task passes them to bwfm_rx_frame.
 	 */
 	struct mtx		 sc_event_rx_mtx;
 	struct mbufq		 sc_event_rx_q;
 	struct task		 sc_event_rx_task;
 	struct taskqueue	*sc_event_rx_tq;
 	/*
-	 * Data transmit queue.  net80211 calls ic_transmit with its TX lock
-	 * (a mutex) held, and an SDIO write sleeps (sc_chip_sx, then the
-	 * MMC request), so bwfm_sdio_txdata only queues the frame and
-	 * sc_tx_task sends it from its own thread, as bwfm_pci does with
-	 * its flow-ring queue.
+	 * Data tx queue.  ic_transmit runs under a mutex and SDIO writes
+	 * sleep, so frames are queued here and sent by sc_tx_task.
 	 */
 	struct mtx		 sc_tx_mtx;
 	struct mbufq		 sc_tx_q;
@@ -139,24 +104,18 @@ struct bwfm_sdio_softc {
 	struct task		 sc_tx_task;
 	struct taskqueue	*sc_tx_tq;
 	/*
-	 * The watchdog's own thread.  Receive on SDIO is polled, so the
-	 * watchdog must never wait behind other work: on the shared
-	 * taskqueue_thread a sleeping task (a firmware command waiting
-	 * for its reply) starved it for seconds, the chip ran out of
-	 * receive buffers and dropped frames, the reply among them.
+	 * The watchdog's own thread.  Rx is polled, so it must not wait
+	 * behind sleeping tasks or the chip runs out of rx buffers.
 	 */
 	struct taskqueue	*sc_wd_tq;
 	/* SDIO card interrupt in use (sdio_enable_intr succeeded). */
 	bool			 sc_card_intr;
 
 	/*
-	 * Periodic SDIO watchdog, on the same 10 ms timer + thread
-	 * pattern as Linux brcmf_sdio_watchdog (sdio.c).  Unlike Linux,
-	 * whose brcmf_sdio_bus_watchdog lets an idle bus sleep, it
-	 * fires every BWFM_WD_POLL_MS to pump the SDIO F2 RX queue.  That
-	 * catches interrupts the ithread missed and keeps the bus active:
-	 * BCM43455 firmware 7.45.18 tears down an association within
-	 * milliseconds of ASSOC if the host goes silent.
+	 * Periodic watchdog, as Linux brcmf_sdio_watchdog, but it never lets
+	 * the bus idle: it drains the F2 rx queue every BWFM_WD_POLL_MS.
+	 * BCM43455 firmware 7.45.18 drops an association if the host goes
+	 * silent right after ASSOC.
 	 */
 	struct callout		 sc_wd_callout;
 	struct task		 sc_wd_task;
@@ -175,20 +134,18 @@ struct bwfm_sdio_softc {
 /* Most F2 drain passes one watchdog tick may run. */
 #define	BWFM_WD_MAX_PASSES	32
 
-/* Forward declarations for the watchdog (used in release_cr4). */
+/* Watchdog forward declarations. */
 static void bwfm_sdio_watchdog_callout(void *arg);
 static void bwfm_sdio_card_intr_enable(struct bwfm_sdio_softc *sc);
 static void bwfm_sdio_watchdog_task(void *arg, int pending);
 
-/* The F1 -> F2 binding global; defined with the F2 sibling driver. */
+/* F1 to F2 binding; defined with the F2 driver. */
 static struct bwfm_sdio_softc * volatile bwfm_sdio_global_softc;
 
 /*
- * Bring the chip up after attach, from a kernel thread: chip id,
- * firmware download, CR4 release and net80211 attach.  The firmware
- * module (e.g. brcmfmac43455_fw) must be loaded first.  0 leaves the
- * chip down; if it goes wrong at boot, "set hw.bwfm_sdio.autostart=0"
- * at the loader prompt.
+ * Bring the chip up from a kernel thread after attach: chip id, firmware
+ * download, CR4 release and net80211 attach.  The firmware module must be
+ * loaded first.  0 leaves the chip down.
  */
 static SYSCTL_NODE(_hw, OID_AUTO, bwfm_sdio, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
     "Broadcom FullMAC SDIO driver");
@@ -202,25 +159,17 @@ static int	bwfm_sdio_net80211_attach_now(struct bwfm_sdio_softc *);
 static void	bwfm_sdio_autostart(void *);
 
 /*
- * The F2 sibling driver's softc.  attach() looks for an already-attached
- * "bwfm_f2" among the sdio bus children and binds to it through this.
+ * Softc of the F2 driver.  attach() binds to an already attached
+ * "bwfm_f2" child of the sdio bus.
  */
 struct bwfm_sdio_f2_softc {
 	device_t		f2_dev;
 	struct bwfm_sdio_softc *f2_parent;	/* F1 softc */
 };
 
-/*
- * BWFM_DPRINTF(&sc->bus_sc, BWFM_DEBUG_SDIO, ...) comes from bwfmvar.h
- * and is gated on the dev.bwfm.N.debug mask, the same on every bus.
- */
+/* BWFM_DPRINTF comes from bwfmvar.h, gated on dev.bwfm.N.debug. */
 
-/*
- * Recognised BCM43xxx prodids (manfid is always 0x02d0 = Broadcom).
- * The list is explicit rather than a wildcard claim; it is only a probe
- * filter.  Names use the Broadcom marketing IDs; Cypress's post-acquisition
- * relabelling is noted in comments where the chip changed name.
- */
+/* Supported BCM43xxx product ids (manfid 0x02d0, Broadcom). */
 struct bwfm_sdio_match {
 	uint16_t	prodid;
 	const char	*name;
@@ -246,7 +195,7 @@ static const struct bwfm_sdio_match bwfm_sdio_chips[] = {
 	{ SDIO_DEVICE_BCM43456, "BCM43456 WLAN (Pi CM4)" },
 };
 
-/* find the table entry for a product id */
+/* Find the table entry for a product id. */
 static const struct bwfm_sdio_match *
 bwfm_sdio_lookup(uint16_t prodid)
 {
@@ -259,41 +208,17 @@ bwfm_sdio_lookup(uint16_t prodid)
 	return (NULL);
 }
 
-/* ------------------------------------------------------------------
- * BCM43xxx chip bring-up: function 1 enable, backplane window,
- * chip-id readback.  Everything later (firmware upload, mailbox setup,
- * BCDC commands) needs function 1 enabled and the backplane window
- * addressable.
- *
- * The sequence has the same chip-side semantics as the start of Linux
- * brcmfmac's brcmf_sdio_probe() (brcmfmac/sdio.c), though the code is
- * structured differently:
- *
- *   1.  CCCR.IO_EN |= 0x02      (host signals "please bring up F1")
- *   2.  poll CCCR.IO_READY      (chip ACKs "F1 is live")
- *   3.  set backplane window    (3 CMD52 writes to F1's SBADDR*)
- *   4.  CMD53 read 4 bytes      (host fetches CC.CHIPID from
- *                                chip-internal address 0x18000000)
- *
- * A chip_id matching the SDIO CIS prodid shows the backplane path works
- * and the chip's PLL is stable enough to clock its internal AXI fabric,
- * which the firmware upload relies on.
- * ------------------------------------------------------------------ */
+/*
+ * Chip bring-up: enable function 1, set the backplane window and read
+ * the chip id, as at the start of Linux brcmf_sdio_probe().
+ */
 
 /*
- * KSO (Keep Sleep Off) control.  Without KSO asserted, the chip
- * autonomously enters a low-power state on its 32 kHz PMU clock:
- * in that state HT_AVAIL_REQ is acknowledged (request bit sticks)
- * but the PMU never spins up the HT PLL.  Result: indefinite wait on
- * HT_AVAIL with no error.
- *
- * Sequence per Linux brcmf_sdio_kso_control(true):
- *   1. writeb SLEEPCSR = KSO_EN
- *   2. poll SLEEPCSR until both KSO and DEVON bits are set
- *
- * The first write may go to the chip's "always-on subsystem" (AOS)
- * wakeup core if the device was asleep: that write CAN return an
- * error even though it succeeded; we re-issue inside the poll.
+ * KSO (Keep Sleep Off).  Without it the chip sleeps on its 32 kHz clock
+ * and latches HT_AVAIL_REQ without starting the HT PLL.  As Linux
+ * brcmf_sdio_kso_control(): write SLEEPCSR = KSO_EN, then poll until
+ * KSO and DEVON are set.  The first write may fail while the chip wakes;
+ * the poll writes it again.
  */
 static int
 bwfm_sdio_kso_enable(struct bwfm_sdio_softc *sc)
@@ -306,9 +231,8 @@ bwfm_sdio_kso_enable(struct bwfm_sdio_softc *sc)
 	err = sdio_write_byte(sc->sc_dev, SBSDIO_FUNC1_SLEEPCSR,
 	    SBSDIO_FUNC1_SLEEPCSR_KSO_EN);
 	/*
-	 * Ignore err from the wake-up write; if the chip was asleep the
-	 * sdiod sleep-write path may signal a CRC error even though the
-	 * KSO bit landed.  Linux explicitly tolerates this.
+	 * A write to a sleeping chip may report a CRC error even though
+	 * the KSO bit landed; Linux ignores it too.
 	 */
 	(void)err;
 	DELAY(2500);	/* PMU 32 kHz domain needs ~2 ms to catch up */
@@ -333,26 +257,10 @@ bwfm_sdio_kso_enable(struct bwfm_sdio_softc *sc)
 }
 
 /*
- * Buscore prep: force ALP and lock HW clock request off.
- *
- * This is the preamble Linux brcmfmac runs in brcmf_sdio_buscoreprep()
- * before chip recognition.  Without it HT_AVAIL_REQ is acknowledged
- * (the bit stays set) but the PMU never spins up HT.  The order
- * matters: force ALP, wait for it, lock the hw clock request off, and
- * only then release the lock and ask for HT.
- *
- * Steps from Linux (only the ALP timeout differs):
- *   1. CHIPCLKCSR = FORCE_HW_CLKREQ_OFF | ALP_AVAIL_REQ  (0x28):
- *      ask for ALP and prevent the chip from auto-requesting HT.
- *   2. Read back; every bit except the two AVAIL status bits
- *      (SBSDIO_AVBITS, 0xC0) must match what we wrote.
- *   3. Poll for ALP_AVAIL (bit 6, 0x40) up to ~5 s.  Linux waits up
- *      to 1 s (PMU_MAX_TRANSITION_DLY); its comment says "may take
- *      up to 15 ms".
- *   4. CHIPCLKCSR = FORCE_HW_CLKREQ_OFF | FORCE_ALP  (0x21):
- *      lock the chip on ALP.
- *   5. DELAY(65).
- *   6. SBSDIO_FUNC1_SDIOPULLUP = 0: disable extra SDIO pull-ups.
+ * Buscore prep, as Linux brcmf_sdio_buscoreprep(): request ALP with
+ * hardware clock requests forced off (0x28), check the readback, wait
+ * for ALP_AVAIL, then lock on ALP (0x21) and clear the SDIO pull-ups.
+ * Without this the PMU never starts HT.  The ALP wait is 5 s (Linux 1 s).
  */
 static int
 bwfm_sdio_buscoreprep(struct bwfm_sdio_softc *sc)
@@ -396,11 +304,8 @@ bwfm_sdio_buscoreprep(struct bwfm_sdio_softc *sc)
 	    retries, clkval);
 
 	/*
-	 * Lock the chip on ALP (FORCE_HW_CLKREQ_OFF | FORCE_ALP) and
-	 * disable extra SDIO pull-ups.  Both are required before any
-	 * backplane CMD53 to chipcommon registers (PMUCONTROL etc.)
-	 * is reliable on BCM43455: without them the chip parks
-	 * subsequent CMD53s and the SDHCI host controller times out.
+	 * Lock on ALP and clear the pull-ups.  On BCM43455 backplane CMD53s
+	 * to chipcommon time out without this.
 	 */
 	clkset = SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_FORCE_ALP;
 	err = sdio_write_byte(sc->sc_dev, SBSDIO_FUNC1_CHIPCLKCSR, clkset);
@@ -425,46 +330,11 @@ bwfm_sdio_buscoreprep(struct bwfm_sdio_softc *sc)
 }
 
 /*
- * Bring the HT (High-Throughput) backplane clock up.
- *
- * After F1 is enabled the chip is on ALP: enough for CC.CHIPID
- * reads but NOT enough for core wrap register writes (CR4 IOCTL,
- * SOCRAM init, d11 reset).  Without HT, IOCTL writes silently drop.
- *
- * The path that gets HT up is chip-family-specific.  Two flavours:
- *
- *  - "non-SR" chips (BCM43340/43342/43362, older parts): host writes
- *    HT_AVAIL_REQ to CHIPCLKCSR and the PMU asynchronously spins HT
- *    up; host polls HT_AVAIL.  This is the documented spec flow.
- *
- *  - "SR-capable" chips (BCM4345 family including the BCM43455 on
- *    Pi 4, plus 4339/4354/4356/4359 etc.): the PMU runs in
- *    save/restore mode and ignores polite HT_AVAIL_REQ pings: the
- *    request bit gets latched but HT_AVAIL never asserts.  Instead
- *    the host must:
- *
- *      1. Set SBSDIO_WCTRL_WAKE_TILL_HT_AVAIL in WAKEUPCTRL so the
- *         sdiod core, when it next powers on, parks the chip in an
- *         HT-requesting state automatically.
- *      2. Write SBSDIO_FORCE_HT to CHIPCLKCSR: this is the strong
- *         form of HT request, telling the PMU to compel HT now, not
- *         to consider asynchronously raising it.
- *
- *    KSO + CARDCAP CMD_NODEC must already be set (we do those
- *    earlier in halt_cr4_now); without them the SR-capable chip
- *    treats even FORCE_HT as a request to dismiss.
- *
- * Every chip this driver supports is SR-capable in practice; the
- * non-SR parts (BCM43340/43342/43362) are older than anything we
- * claim to support, so every chip is treated as SR-capable.
- *
- * CHIPCLKCSR + WAKEUPCTRL live at func 1 SDIO offsets below 0x18000
- * so they do NOT need the backplane window programmed; CMD52 to
- * func 1 hits them directly.
- *
- * Reference: Infineon WHD (BSD-3-Clause) whd_enable_save_restore()
- * in WiFi_Host_Driver/src/whd_chip.c.  Constants from
- * WiFi_Host_Driver/src/bus_protocols/whd_sdio.h.
+ * Bring up the HT backplane clock; without it core wrapper writes are
+ * dropped.  Save/restore chips (all supported here) ignore HT_AVAIL_REQ,
+ * so set WAKE_TILL_HT_AVAIL in WAKEUPCTRL and write FORCE_HT, with KSO
+ * and CMD_NODEC already set.  Both are F1 CMD52 registers outside the
+ * backplane window.  From Infineon WHD whd_chip.c.
  */
 static int
 bwfm_sdio_request_ht_clock(struct bwfm_sdio_softc *sc)
@@ -473,10 +343,8 @@ bwfm_sdio_request_ht_clock(struct bwfm_sdio_softc *sc)
 	int err, retries;
 
 	/*
-	 * Set WAKE_TILL_HT_AVAIL in WAKEUPCTRL so the sdiod core's wake
-	 * path raises HT automatically after the next power-up.  Most
-	 * BCM43xxx have other WAKEUPCTRL bits set by the chip at reset;
-	 * RMW preserves them.
+	 * Set WAKE_TILL_HT_AVAIL so the sdiod core raises HT on wake.
+	 * Read-modify-write keeps the bits set at reset.
 	 */
 	err = sdio_read_byte(sc->sc_dev, SBSDIO_FUNC1_WAKEUPCTRL, &wctrl);
 	if (err != 0) {
@@ -493,10 +361,8 @@ bwfm_sdio_request_ht_clock(struct bwfm_sdio_softc *sc)
 	}
 
 	/*
-	 * Clear all clock requests first so the next write isn't OR-ing
-	 * with a stale CHIPCLKCSR.  Mirrors OpenBSD bwfm_sdio_attach's
-	 * final CHIPCLKCSR=0 after the WLANRESET + RES_RELOAD pair:
-	 * gets the chip out of "asking for ALP" before we ask for HT.
+	 * Clear all clock requests before asking for HT, as OpenBSD
+	 * bwfm_sdio_attach does after WLANRESET and RES_RELOAD.
 	 */
 	err = sdio_write_byte(sc->sc_dev, SBSDIO_FUNC1_CHIPCLKCSR, 0);
 	if (err != 0) {
@@ -505,11 +371,7 @@ bwfm_sdio_request_ht_clock(struct bwfm_sdio_softc *sc)
 		return (err);
 	}
 
-	/*
-	 * Now ask for HT.  With WLANRESET + RES_RELOAD done, the PMU
-	 * has a real resource graph and HT_AVAIL_REQ becomes a serviced
-	 * transition rather than a politely-ignored bit toggle.
-	 */
+	/* Ask for HT; after RES_RELOAD the PMU services the request. */
 	err = sdio_write_byte(sc->sc_dev, SBSDIO_FUNC1_CHIPCLKCSR,
 	    SBSDIO_HT_AVAIL_REQ);
 	if (err != 0) {
@@ -519,11 +381,9 @@ bwfm_sdio_request_ht_clock(struct bwfm_sdio_softc *sc)
 	}
 
 	/*
-	 * Poll for HT_AVAIL but treat its absence as informational, not
-	 * fatal.  On SR-capable chips the WHD reference path never polls:
-	 * KSO + FORCE_HT are the contract, and backplane writes are
-	 * expected to work even if CHIPCLKCSR doesn't show HT_AVAIL.  The
-	 * next step, the CR4 IOCTL write, is the real test.
+	 * HT_AVAIL may never show on save/restore chips (WHD does not
+	 * poll), so a timeout is only logged.  The CR4 IOCTL write that
+	 * follows is the real test.
 	 */
 	for (retries = 0; retries < 200; retries++) {
 		err = sdio_read_byte(sc->sc_dev, SBSDIO_FUNC1_CHIPCLKCSR,
@@ -543,19 +403,9 @@ bwfm_sdio_request_ht_clock(struct bwfm_sdio_softc *sc)
 }
 
 /*
- * Enable function 1.  SDIO function 0 (CCCR) is always alive; every
- * other function starts disabled and must be brought online by the
- * host writing 1<<N to CCCR.IO_EN.  The chip then powers up its
- * function-N internal block (PLL, registers, RAM windows), and when
- * ready sets bit N in CCCR.IO_READY.  Polling that bit is the only
- * way to know F1 is actually usable: issuing CMD52 to F1 before
- * IO_READY ticks risks the chip returning all-zeros, "invalid
- * function" R5 flags, or timing out.
- *
- * Timeout: bring-up on BCM43xxx is typically <10 ms.  We give it
- * 500 ms to absorb DMA reset cycles and the occasional slow PLL
- * lock; if F1 hasn't come up by then something is fundamentally
- * wrong with the chip's power or clock domain.
+ * Enable function 1 and wait for its bit in CCCR.IO_READY; CMD52s to F1
+ * before that may return zeros or time out.  Bring-up usually takes
+ * under 10 ms; allow 500 ms.
  */
 static int
 bwfm_sdio_enable_func1(struct bwfm_sdio_softc *sc)
@@ -581,11 +431,7 @@ bwfm_sdio_enable_func1(struct bwfm_sdio_softc *sc)
 		return (err);
 	}
 
-	/*
-	 * Poll CCCR.IO_READY until F1's ready bit ticks.  Linux uses
-	 * the same constant (SDIO_FUNC_READY_1 = 0x02); the bit
-	 * position mirrors IO_EN by design.
-	 */
+	/* Poll CCCR.IO_READY for the F1 bit (Linux SDIO_FUNC_READY_1). */
 	for (retries = 0; retries < 500; retries++) {
 		err = sdio_cccr_read_byte(sc->sc_dev, SD_IO_CCCR_FN_READY,
 		    &io_ready);
@@ -604,15 +450,9 @@ bwfm_sdio_enable_func1(struct bwfm_sdio_softc *sc)
 
 set_blksize:
 	/*
-	 * Program F1's per-function block size in FBR1.IOBLKSZ.
-	 * sdio_attach reads the CIS-advertised block size into sc_blksize
-	 * but never writes it back to the card: the FBR register stays at
-	 * its power-on default and any block-mode CMD53 fails with a data
-	 * CRC error (host and card disagreeing on how many bytes per block
-	 * to compute CRC over).  The CIS-reported value (64 B for BCM43455)
-	 * is what we honour.  FBR1 starts at SD_IO_FBR_START_F(1) = 0x100
-	 * in F0 address space; IOBLKSZ is the 2-byte LE field at offset
-	 * 0x10..0x11.
+	 * Set FBR1.IOBLKSZ to the CIS block size (64 on BCM43455).  The
+	 * card keeps its power-on default otherwise, and block-mode CMD53s
+	 * fail with data CRC errors.
 	 */
 #ifdef BWFM_SDIOB
 	/* sdiob tracks the block size, so it has to be the one to set it. */
@@ -653,22 +493,11 @@ set_blksize:
 }
 
 /*
- * Program the backplane window so a subsequent CMD52/CMD53 to func 1
- * at sdio_offset = (chip_addr & 0x7FFF) accesses the chip's internal
- * `chip_addr`.  The window covers 32 KB; we cache the current base
- * in sc_sbwad and skip the SBADDR writes when the new chip_addr
- * stays inside the same 32 KB slot.  That short-circuit matters for
- * firmware upload where the host pushes consecutive 64-byte chunks
- * into a contiguous RAM range: without caching we'd burn three
- * CMD52s per chunk on bytes that haven't changed.
- *
- * Byte boundaries follow Linux brcmfmac's set_backplane_window():
- *   SBADDRLOW  := (chip_addr >> 8)  & 0xFF
- *   SBADDRMID  := (chip_addr >> 16) & 0xFF
- *   SBADDRHIGH := (chip_addr >> 24) & 0xFF
- * The chip itself extracts bit 15 of SBADDRLOW to position the window
- * on a 32 KB boundary; bits 8..14 are mathematical noise (they get
- * overridden by the SDIO offset on every actual access).
+ * Point the 32 KB backplane window at chip_addr, so that F1 offset
+ * (chip_addr & 0x7FFF) reaches it.  The base is cached in sc_sbwad and
+ * the SBADDR writes are skipped while it does not change.  As Linux
+ * set_backplane_window(), SBADDRLOW, MID and HIGH take bits 8-15, 16-23
+ * and 24-31 of the base; the chip uses only bit 15 of SBADDRLOW.
  */
 static int
 bwfm_sdio_set_backplane(struct bwfm_sdio_softc *sc, uint32_t chip_addr)
@@ -681,29 +510,18 @@ bwfm_sdio_set_backplane(struct bwfm_sdio_softc *sc, uint32_t chip_addr)
 	diff = newbase ^ sc->sc_sbwad;
 
 	/*
-	 * Skip only when a cached window is established (sc_sbwad != 0)
-	 * and the new base falls inside it.  sc_sbwad == 0 means the
-	 * cache is uninitialised: cold attach, after a module reload, or
-	 * after an I/O error reset it in the fail: path below.  The
-	 * chip's SBADDR* bytes may hold leftover state then, so the diff
-	 * cannot be trusted and every byte must be written.
+	 * sc_sbwad == 0 means the cache is unset (attach, or after an I/O
+	 * error), and the chip's SBADDR bytes are unknown.
 	 */
 	if (sc->sc_sbwad != 0 && diff == 0)
 		return (0);
 
 	/*
-	 * Only write the SBADDR bytes that actually changed.  (Linux
-	 * skips the update only when the whole window is unchanged and
-	 * otherwise writes all three bytes.)  When cold (sc_sbwad == 0)
-	 * all three are written regardless of the diff, because a stale
-	 * chip-side byte would otherwise leave the window on the wrong
-	 * region: a leftover SBADDRMID=0x10 from a CR4 access would turn
-	 * a CC.CHIPID read at 0x18000000 into one at 0x18100000.
-	 *
-	 * The byte values come from newbase, not chip_addr, so the low
-	 * bits of chip_addr can't end up in SBADDR{LOW,MID}; a stray
-	 * SBADDRLOW=0x04 (from chip_addr=0x18000400) wedges the next
-	 * CMD53 with MMC_ERR_INVALID until the chip recovers.
+	 * Write only the SBADDR bytes that changed, or all three when the
+	 * cache is unset.  A stale SBADDRMID left from a CR4 access would
+	 * move a read of 0x18000000 to 0x18100000.  Take the bytes from
+	 * newbase: stray low bits in SBADDRLOW wedge the next CMD53 with
+	 * MMC_ERR_INVALID.
 	 */
 	unset = (sc->sc_sbwad == 0);
 
@@ -739,9 +557,8 @@ fail:
 }
 
 /*
- * 32-bit write at a chip-internal address through the backplane
- * window.  Mirror image of bwfm_sdio_bp_read32.  Local uint32_t
- * lives on the stack so the host DMA path can grab a real KVA.
+ * 32-bit write to a chip address through the backplane window.  The
+ * value is on the stack so the host DMA path has a real KVA.
  */
 static int
 bwfm_sdio_bp_write32(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
@@ -770,16 +587,10 @@ bwfm_sdio_bp_write32(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
 }
 
 /*
- * 32-bit read of a chip-internal address through the backplane
- * window.  Sets the window if needed, then issues a single CMD53 byte
- * read for 4 bytes at SDIO offset = (chip_addr & 0x7FFF) | 0x8000.
- * The 0x8000 bit (SBSDIO_SB_ACCESS_2_4B_FLAG) tells the chip we want
- * a wide access: without it the chip serves the request 1 byte at a
- * time regardless of CMD53's count field.
- *
- * The value lands in a 4-byte-aligned local uint32_t that the host
- * controller can DMA into directly.  `*valp` is filled only on
- * success.
+ * 32-bit read of a chip address through the backplane window, at F1
+ * offset (chip_addr & 0x7FFF) | SBSDIO_SB_ACCESS_2_4B_FLAG.  Without
+ * that flag the chip serves the read one byte at a time.  *valp is set
+ * only on success.
  */
 static int
 bwfm_sdio_bp_read32(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
@@ -808,30 +619,12 @@ bwfm_sdio_bp_read32(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
 }
 
 /*
- * Per-chip firmware/RAM recipe table.  Each row says: "if CC.CHIPID
- * matches (chip_id, chiprev_mask), the chip wants firmware blob
- * `brcmfmac<fw_name>-sdio.bin` loaded at chip RAM address `ram_base`,
- * and after upload its `arm_core` family needs the corresponding
- * passive/active sequence."
- *
- * The chiprev_mask is a 32-bit bitmask where bit N means "revision N
- * matches this row".  Multiple rows can share a chip_id when
- * different revs use different firmware lineages: e.g. BCM4345 has
- * one mask for the 43455 firmware and another for the 43456
- * firmware.  When iterating we match the first row where chip_id ==
- * row->chip_id AND (1 << rev) & row->chiprev_mask, top to bottom.
- *
- * Source of truth: Linux brcmfmac drivers/net/wireless/broadcom/
- * brcm80211/brcmfmac/sdio.c brcmf_sdio_fwnames[], cross-checked
- * against the rambase function in chip.c.  Only chips found on common
- * hardware (Pi 3, Pi 4, common dev boards) are listed.  One row
- * departs from Linux: the 43430 rev A1 row asks for
- * brcmfmac43430a1-sdio, where Linux uses brcmfmac43430-sdio.
- *
- * The SDIO CIS prodid 0xa9a6 is shared by BCM43430-class and
- * BCM43455-class boards; a Pi 4 with that prodid reads CC.CHIPID =
- * 0x4345 rev 6, which is BCM43455 silicon needing different firmware.
- * Always select firmware from CC.CHIPID, never from the SDIO prodid.
+ * Firmware and RAM layout per chip.  A row matches when chip_id is equal
+ * and bit (1 << rev) is set in chiprev_mask; the first match wins.  From
+ * Linux brcmfmac sdio.c brcmf_sdio_fwnames[] and chip.c; the 43430 rev A1
+ * row asks for brcmfmac43430a1-sdio instead of brcmfmac43430-sdio.
+ * SDIO prodid 0xa9a6 is used by both BCM43430 and BCM43455 boards, so
+ * pick the firmware from CC.CHIPID, never from the prodid.
  */
 static const struct bwfm_sdio_chip_recipe bwfm_sdio_recipes[] = {
 	{ BWFM_CHIP_BCM43430, 0x00000001, 0x000000, BWFM_ARM_CM3,
@@ -859,11 +652,8 @@ static const struct bwfm_sdio_chip_recipe bwfm_sdio_recipes[] = {
 };
 
 /*
- * Lookup a recipe row for (chip_id, chip_rev).  Returns NULL if no
- * row matches: which is a real diagnostic: it means the chip is
- * either too new for our table or one of the prodid-coincident chips
- * we haven't characterised yet.  Caller must not proceed with
- * firmware upload in that case.
+ * Find the recipe row for (chip_id, chip_rev).  NULL means the chip is
+ * not in the table and the firmware must not be uploaded.
  */
 static const struct bwfm_sdio_chip_recipe *
 bwfm_sdio_lookup_recipe(uint16_t chip_id, uint8_t chip_rev)
@@ -884,7 +674,7 @@ bwfm_sdio_lookup_recipe(uint16_t chip_id, uint8_t chip_rev)
 	return (NULL);
 }
 
-/* readable name for an ARM core */
+/* Readable name for an ARM core. */
 static const char *
 bwfm_sdio_arm_name(enum bwfm_arm_core c)
 {
@@ -897,11 +687,8 @@ bwfm_sdio_arm_name(enum bwfm_arm_core c)
 }
 
 /*
- * Smoke test + recipe lookup.  Bring F1 up, read CC.CHIPID, decode
- * it, then look up the matching firmware recipe and log everything
- * we know about what this chip wants.  Logging both halves together
- * keeps the per-chip lookup verifiable against the Linux table during
- * bring-up of new boards.
+ * Bring F1 up, read and decode CC.CHIPID, and log the matching firmware
+ * recipe, to check the table against Linux on new boards.
  */
 static int
 bwfm_sdio_read_chipid_now(struct bwfm_sdio_softc *sc)
@@ -943,10 +730,9 @@ bwfm_sdio_read_chipid_now(struct bwfm_sdio_softc *sc)
 	    r->nvram_board != NULL ? r->nvram_board : r->fw_name);
 
 	/*
-	 * Look up the firmware blobs via firmware(9) and log their sizes,
-	 * or, if missing, the filename the operator needs to install.
-	 * The references are released at once; the upload path takes
-	 * its own.
+	 * Look up the firmware files and log their sizes, or the file
+	 * name to install if one is missing.  The upload takes its own
+	 * references.
 	 */
 	{
 		char fwname[64];
@@ -987,31 +773,17 @@ bwfm_sdio_read_chipid_now(struct bwfm_sdio_softc *sc)
 static int bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc);
 
 /*
- * Pin the parent SDHCI controller's interrupt to a specific CPU.
- *
- * The Pi 4 GIC routes every SPI to CPU0 by default.  bwfm's CMD53
- * storm on sdhci_bcm0 generates so many interrupts on CPU0 that the
- * sibling sdhci_bcm1 (which hosts the SD card / root FS) cannot get
- * its 8 ms hardware data-line timeout serviced: the SD controller
- * declares "Controller timeout" and UFS root panics.
- *
- * Moving sdhci_bcm0's IRQ to a non-CPU0 leaves CPU0 to sdhci_bcm1's
- * ithread alone.  We walk bwfm0 -> sdio0 -> mmc0 -> sdhci_bcm0,
- * grab the IRQ resource from its resource list, and call
- * intr_setaffinity to retarget the GIC and rebind the ithread.
- *
- * Returns 0 on success, non-zero on lookup or setaffinity failure.
- * Safe to call multiple times: it just reapplies the affinity.
+ * Move the parent SDHCI controller's interrupt off CPU0.  The Pi 4 GIC
+ * routes every SPI to CPU0, and the CMD53 load on sdhci_bcm0 there keeps
+ * sdhci_bcm1 (SD card, root file system) from servicing its 8 ms data
+ * timeout, which panics the root file system.  Safe to call again.
  */
 /*
- * Bring the SDIO bus up to full width and speed.  The bus layer hands
- * the card over still in its identification state, 1 bit wide and at
- * the 400 kHz identification clock, which caps data at about 35 KB/s
- * and makes the firmware upload take 14 s.  Linux runs this chip at 4
- * bits and high speed (50 MHz).  Switch the card first (CCCR bus
- * interface, then CCCR speed), then the host to match.  On any CCCR
- * failure the bus is left as it was.  This belongs in the SDIO bus
- * driver; it is here until that layer does it.
+ * Switch the SDIO bus to 4 bits and high speed (50 MHz), as Linux does.
+ * The bus layer leaves the card at 1 bit and 400 kHz, which makes the
+ * firmware upload take 14 s.  Switch the card (CCCR bus interface, then
+ * speed) and then the host; on a CCCR failure nothing changes.
+ * XXX belongs in the SDIO bus driver.
  */
 static int bwfm_sdio_bus_width = 4;
 SYSCTL_INT(_hw_bwfm_sdio, OID_AUTO, f2_block_mode, CTLFLAG_RWTUN,
@@ -1076,11 +848,10 @@ set_clock:
 	fmax = mmcbr_get_f_max(mmcbus);
 	if (fmax > 0 && clock > fmax)
 		clock = fmax;
-	/*
-	 * Above 25 MHz the card must be in high-speed mode: set EHS and
-	 * read it back, as SDIO spec 3.00 section 12.1 describes; the
-	 * card has switched only if SHS and EHS both read as 1.
-	 */
+		/*
+		 * Above 25 MHz set EHS and read it back (SDIO spec 3.00
+		 * 12.1); the card has switched only if SHS and EHS are 1.
+		 */
 	if (clock > 25000000) {
 		if (sdio_cccr_read_byte(sc->sc_dev, SD_IO_CCCR_SPEED,
 		    &speed) == 0 && (speed & CCCR_SPEED_SHS) != 0 &&
@@ -1165,44 +936,25 @@ bwfm_sdio_pin_host_irq(struct bwfm_sdio_softc *sc, int cpu)
 }
 
 /*
- * Stream a buffer into chip memory via the backplane window.
- *
- * The window covers 32 KB at a 32-KB-aligned base; CMD53 writes to
- * SDIO offset (chip_addr & 0x7FFF) auto-increment within the window
- * and stop at offset 0x8000.  We chunk the source so each CMD53 stays
- * within a single window, reprogramming SBADDR{LOW,MID,HIGH} when the
- * upload crosses a 32-KB boundary.
- *
- * Bulk can use block-mode CMD53 (511 blocks * F1 block_size = 32704 B
- * per transaction).  Block mode keeps the block stream inside the
- * SDHCI hardware, so there is one TRANS_COMPLETE IRQ per CMD53 instead
- * of one per <=64 B byte-mode CMD53; for a 622 KB firmware upload that
- * is ~40 interrupts instead of ~10k, which keeps the shared SDHCI
- * ithread from starving sdhci_bcm1 (SD card / root FS) into a
- * controller timeout panic.
- *
- * Sub-block tails (len < block_size) fall back to byte-mode CMD53
- * via sdio_write_multi: only happens at the very end of the
- * firmware blob if its size isn't a multiple of the block size.
+ * Write a buffer into chip memory through the backplane window,
+ * splitting it so no CMD53 crosses a 32 KB window boundary.  Block-mode
+ * CMD53 (up to 511 blocks) takes one interrupt per transfer instead of
+ * one per 64 bytes, about 40 instead of 10000 for the firmware.  A tail
+ * shorter than a block goes out in byte mode.
  */
 #define	BWFM_SDIO_CMD53_MAX_BLOCKS	511
 
 /*
- * Block-mode CMD53 cap.  Disabled by default (0) because non-MMCCAM
- * kernels' sdhci.c ignores data->block_size/block_count and computes
- * blocks-of-512 internally, so any block-mode CMD53 with nblocks > 1
- * fails MMC_ERR_BADCRC (card emits CRC per 64-B block; SDHCI checks
- * one CRC over the whole transfer).  Even nblocks=1 buys nothing over
- * byte-mode at the same byte count.  Left as a tunable so a future
- * MMCCAM build can enable it without code changes.
+ * Block-mode CMD53 cap, off (0) by default.  Without MMCCAM, sdhci.c
+ * assumes 512-byte blocks, so a multi-block CMD53 with 64-byte blocks
+ * fails MMC_ERR_BADCRC.
  */
 static int bwfm_sdio_cmd53_max_blocks = 0;
 
 /*
- * Cap byte-mode CMD53 chunk size (in bytes).  Default 64 because
- * bcm2835_sdhci (the WiFi-side SDHCI on Pi 4) rejects byte-mode CMD53s
- * larger than the F1 IO block size with EIO.  Tunable so other hosts
- * with looser limits can bump it (up to 512, sdio_write_multi's cap).
+ * Byte-mode CMD53 size cap.  bcm2835_sdhci on the Pi 4 rejects byte-mode
+ * CMD53s larger than the F1 block size with EIO.  Up to 512, the
+ * sdio_write_multi limit.
  */
 static int bwfm_sdio_byte_chunk = 64;
 
@@ -1320,10 +1072,8 @@ bwfm_sdio_f2_blocks(void *arg, void *buf, size_t nblocks, bool write)
 }
 
 /*
- * Issue a single block-mode CMD53 transfer.  nblocks must be 1..511
- * (the 9-bit length field; 0 would encode "infinite" which we never
- * want).  blocksize is the F1 IO block size programmed by sdio_attach
- * via CCCR.FBR1.IO_BLKSIZE.
+ * One block-mode CMD53.  nblocks is 1 to 511 (9-bit field; 0 means
+ * infinite).  blocksize is the F1 block size set in FBR1.
  */
 static int
 bwfm_sdio_cmd53_block_xfer(struct bwfm_sdio_softc *sc, uint32_t off,
@@ -1386,7 +1136,7 @@ bwfm_sdio_cmd53_block_xfer(struct bwfm_sdio_softc *sc, uint32_t off,
 }
 #endif
 
-/* write a block into the chip's RAM */
+/* Write a block into the chip's RAM. */
 static int
 bwfm_sdio_socram_write(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
     const void *buf, size_t len)
@@ -1433,20 +1183,12 @@ bwfm_sdio_socram_write(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
 			}
 		} else {
 			/*
-			 * Byte-mode CMD53.  Chunk size capped by
-			 * bwfm_sdio_byte_chunk; bcm2835_sdhci has
-			 * a 512-byte DMA segment ceiling, and
-			 * sdio_write_multi also caps at 512.
-			 *
-			 * When the remaining payload is a sub-block tail
-			 * (len < blocksize and < cap), pad up to blocksize
-			 * with zeros in a stack buffer.  bcm2835_sdhci's
-			 * BCM_SDHCI_SEGSZ_LEFT does rounddown(len, 512) and
-			 * its PIO fallback truncates the last 2 bytes of a
-			 * non-block-aligned transfer.  Padding to the F1
-			 * block size keeps the upload byte-exact for the
-			 * payload range (excess zeros land in SOCRAM past
-			 * the firmware end where nothing executes).
+			 * Byte-mode CMD53, capped by bwfm_sdio_byte_chunk
+			 * (bcm2835_sdhci DMA segments are 512 bytes).  Pad
+			 * a tail shorter than a block with zeros:
+			 * bcm2835_sdhci drops the last bytes of a transfer
+			 * that is not block-aligned.  The padding lands past
+			 * the end of the firmware.
 			 */
 			size_t cap = (size_t)bwfm_sdio_byte_chunk;
 
@@ -1498,20 +1240,10 @@ bwfm_sdio_socram_write(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
 		len -= chunk;
 
 		/*
-		 * Throttle to keep individual bursts under sdhci_bcm1's
-		 * 8 ms hardware data-line timeout.  sdhci_bcm1's SDMA needs
-		 * SDHCI_DMA_ADDRESS updates from the host every 512 B; if a
-		 * burst of back-to-back CMD53s on sdhci_bcm0 saturates the
-		 * shared ithread for longer than 8 ms the SD controller
-		 * itself raises a controller timeout and UFS root panics
-		 * (the per-CMD software watchdog is generous, 1 s, but
-		 * the hardware bit-bang timeout fires first).
-		 *
-		 * pause(1) every 512 B (= 8 chunks at 64 B/CMD53) keeps each
-		 * busy-burst around 400 us before yielding for ~1 ms.  Total
-		 * throttle ~1.2 s across the 622 KB upload; each pause
-		 * gives the shared ithread enough contiguous time to service
-		 * sdhci_bcm1's DMA borders.
+		 * Pause every 512 bytes so CMD53 bursts on sdhci_bcm0 do
+		 * not hold the shared ithread past sdhci_bcm1's 8 ms data
+		 * timeout, which panics the root file system.  This adds
+		 * about 1.2 s to the upload.
 		 */
 		if (((size_t)(chip_addr - start_addr) & 0x1ff) == 0)
 			pause("bwfmthr", 1);
@@ -1529,7 +1261,7 @@ bwfm_sdio_socram_write(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
 	return (0);
 }
 
-/* read a block from the chip's RAM */
+/* Read a block from the chip's RAM. */
 static int
 bwfm_sdio_socram_read(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
     void *buf, size_t len)
@@ -1566,29 +1298,17 @@ bwfm_sdio_socram_read(struct bwfm_sdio_softc *sc, uint32_t chip_addr,
 }
 
 /*
- * Upload firmware (and NVRAM) into chip RAM (the CR4 TCM on
- * BCM43455).  Matches the brcmf_sdio_download_firmware() /
- * bwfm_sdio_load_microcode() path on Linux / OpenBSD: firmware blob
- * at chip ram_base, NVRAM at the tail of RAM at (ram_base + ramsize -
- * nvram_len).  Unlike Linux we don't read ramsize from the CR4 bank
- * registers but use the known size (BWFM_43455_RAM_SIZE, 800 KB).  The
- * first and last 16 bytes of each region are read back to verify.
- *
- * The CR4 wrap stays powered down throughout, since the upload doesn't
- * touch it.  The PMU brings up the CR4 power island later, when CR4 is
- * released from reset and the firmware requests its resources.
+ * Upload the firmware to ram_base and the NVRAM to the end of RAM, as
+ * Linux brcmf_sdio_download_firmware() and OpenBSD
+ * bwfm_sdio_load_microcode().  RAM size is fixed (BWFM_43455_RAM_SIZE)
+ * instead of read from the CR4 bank registers.  The first and last 16
+ * bytes of each region are read back.  The CR4 stays in reset.
  */
 /*
- * Pack a raw NVRAM text blob into the binary form the firmware expects.
- *
- * The .txt we load is human-readable "key=value" lines with comments and
- * newlines.  The firmware instead wants the lines NUL-separated with the
- * comments removed, padded to a 4-byte boundary, and a length token as
- * the final word.  The firmware reads that token at the top of RAM to
- * locate and parse the NVRAM: without it the vars (nocrc, board params)
- * are never found and the fw's integrity check fails.  Port of Linux
- * brcmfmac brcmf_fw_nvram_strip().  Returns the packed length (including
- * the 4-byte token) or 0 on failure.
+ * Convert NVRAM text to the firmware's form: comments dropped, entries
+ * NUL-separated, padded to 4 bytes, and a length token in the last word.
+ * The firmware finds the NVRAM by that token.  Port of Linux
+ * brcmf_fw_nvram_strip().  Returns the packed length or 0 on failure.
  */
 static size_t
 bwfm_sdio_nvram_strip(const uint8_t *data, size_t data_len,
@@ -1600,19 +1320,19 @@ bwfm_sdio_nvram_strip(const uint8_t *data, size_t data_len,
 	while (i < data_len) {
 		uint8_t c = data[i];
 
-		/* skip inter-entry whitespace and stray NULs */
+		/* Skip whitespace and stray NULs between entries. */
 		if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
 		    c == '\0') {
 			i++;
 			continue;
 		}
-		/* comment line -> skip to end of line */
+		/* Skip a comment line. */
 		if (c == '#') {
 			while (i < data_len && data[i] != '\n')
 				i++;
 			continue;
 		}
-		/* entry: accumulate "key=value" until a non-NVRAM char */
+		/* Entry: collect "key=value" up to a non-NVRAM character. */
 		{
 			size_t start = i, len;
 			bool have_eq = false;
@@ -1620,7 +1340,7 @@ bwfm_sdio_nvram_strip(const uint8_t *data, size_t data_len,
 			while (i < data_len) {
 				uint8_t d = data[i];
 
-				/* is_nvram_char: printable ASCII, not '#' */
+				/* is_nvram_char: printable ASCII, not '#'. */
 				if (d < 0x20 || d >= 0x7f || d == '#')
 					break;
 				if (d == '=')
@@ -1628,7 +1348,7 @@ bwfm_sdio_nvram_strip(const uint8_t *data, size_t data_len,
 				i++;
 			}
 			len = i - start;
-			/* keep real key=value lines; drop RAW1 + keyless */
+			/* Keep key=value lines; drop RAW1 and keyless ones. */
 			if (have_eq && len >= 2 &&
 			    !(len >= 4 &&
 			      strncmp((const char *)&data[start], "RAW1", 4) == 0)) {
@@ -1644,14 +1364,14 @@ bwfm_sdio_nvram_strip(const uint8_t *data, size_t data_len,
 	if (j == 0)
 		return (0);
 
-	/* pad to roundup(len + 1, 4): the extra NUL terminates the list */
+	/* Pad to roundup(len + 1, 4); the extra NUL ends the list. */
 	new_length = (uint32_t)((j + 1 + 3) & ~(size_t)3);
 	if ((size_t)new_length + 4 > out_cap)
 		return (0);
 	while (j < new_length)
 		out[j++] = 0;
 
-	/* length token as the final word: (~n << 16) | (n & 0xffff), n=len/4 */
+	/* Length token: (~n << 16) | (n & 0xffff), n = len / 4. */
 	token = new_length / 4;
 	token = (~token << 16) | (token & 0x0000FFFFu);
 	t_le = htole32(token);
@@ -1677,11 +1397,8 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	sx_assert(&sc->sc_chip_sx, SA_XLOCKED);
 
 	/*
-	 * Same prelude as halt_cr4_now: soft-reset first so the chip is
-	 * in a known state whatever an earlier attempt left behind.
-	 * Otherwise the KSO enable loop can hang on a chip whose
-	 * SLEEPCSR.DEVON is stuck mid-state from a half-completed
-	 * bring-up.
+	 * Soft reset first, as halt_cr4_now does.  A half-done bring-up
+	 * can leave SLEEPCSR.DEVON stuck and hang the KSO loop.
 	 */
 	device_printf(sc->sc_dev,
 	    "load_firmware: phase 1/8 chip soft-reset (do_upload=%d)\n",
@@ -1690,10 +1407,9 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	if (err != 0)
 		return (err);
 	/*
-	 * The soft reset puts the card's CCCR back to 1-bit at default
-	 * speed, so the bus is switched only now, before the first data
-	 * transfer.  Done earlier, the card is reset under a 4-bit host
-	 * and every CMD53 after it fails.
+	 * The soft reset puts the card back to 1 bit at default speed, so
+	 * switch the bus only now.  Switched before the reset, every
+	 * CMD53 after it fails.
 	 */
 	bwfm_sdio_bus_speedup(sc);
 
@@ -1748,10 +1464,7 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	    "load_firmware: chip=0x%04x rev=%u ram_base=0x%06x fw=%s\n",
 	    chip_id, chip_rev, r->ram_base, r->fw_name);
 
-	/*
-	 * Publish the fw basename so bwfm.c's CLM-blob upload path can
-	 * request the per-chip blob instead of a hardcoded name.
-	 */
+	/* Publish the firmware base name for the CLM blob upload in bwfm.c. */
 	snprintf(sc->bus_sc.sc_fw_basename,
 	    sizeof(sc->bus_sc.sc_fw_basename),
 	    "brcmfmac%s-sdio", r->fw_name);
@@ -1804,30 +1517,17 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	    r->ram_base);
 
 	/*
-	 * Pin this thread to the highest-numbered CPU for the upload.
-	 * The Pi 4 GIC routes both sdhci_bcm0 + sdhci_bcm1 interrupts to
-	 * CPU0 by default; the woken-thread-runs-where-waker-was scheduler
-	 * heuristic then keeps the bwfm bring-up thread on CPU0 too,
-	 * ping-ponging against sdhci_bcm0's ithread.  sdhci_bcm1's ithread
-	 * then has to compete for CPU0 against the bwfm/bcm0 cycle and its
-	 * SDHCI_INT_DMA_END border interrupts arrive too late: the SD
-	 * card software watchdog declares timeout and UFS root panics.
-	 *
-	 * Binding to mp_ncpus-1 takes the bwfm-side traffic off CPU0
-	 * entirely; the SDHCI ithreads share CPU0 fairly and sdhci_bcm1's
-	 * borders get serviced in time.  Unbinding after the upload
-	 * restores the thread to the scheduler's normal CPU selection.
+	 * Bind this thread to the last CPU for the upload.  On the Pi 4
+	 * both SDHCI interrupts go to CPU0; left there next to
+	 * sdhci_bcm0's ithread, it delays sdhci_bcm1's DMA interrupts
+	 * until the SD card times out and the root file system panics.
 	 */
 	{
 		int bind_cpu = mp_ncpus > 1 ? mp_ncpus - 1 : 0;
 
 		/*
-		 * Move the host SDHCI's IRQ off CPU0 first.  Without this,
-		 * the sibling SDHCI's ithread (sdhci_bcm1 / SD root) shares
-		 * CPU0 with sdhci_bcm0 and starves.  Best-effort: log on
-		 * failure but proceed: the upload may still complete if
-		 * the host is on a different platform where this isn't
-		 * needed.
+		 * Move the SDHCI interrupt off CPU0 too.  Failure is only
+		 * logged; other platforms may not need it.
 		 */
 		(void)bwfm_sdio_pin_host_irq(sc, bind_cpu);
 
@@ -1839,9 +1539,7 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 		    bind_cpu, mp_ncpus);
 	}
 
-	/*
-	 * Upload firmware to ram_base.
-	 */
+	/* Upload the firmware to ram_base. */
 	err = bwfm_sdio_socram_write(sc, r->ram_base,
 	    fw_blob->data, fw_blob->datasize);
 	if (err != 0) {
@@ -1851,9 +1549,8 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	}
 
 	/*
-	 * Verify by reading back the first 16 and last 16 bytes.  If
-	 * those round-trip we trust the bulk upload landed: the
-	 * window-crossing path is the same for every chunk.
+	 * Read back the first and last 16 bytes.  Every chunk takes the
+	 * same path, so these are enough.
 	 */
 	err = bwfm_sdio_socram_read(sc, r->ram_base, head, sizeof(head));
 	if (err != 0)
@@ -1874,11 +1571,9 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	if (memcmp(tail, (const uint8_t *)fw_blob->data +
 	    fw_blob->datasize - sizeof(tail), sizeof(tail)) != 0) {
 		/*
-		 * When the firmware size is not a multiple of 4 (e.g.
-		 * 488193 = 0x77301 for brcmfmac43455-sdio.bin), the
-		 * backplane CMD53 read of the tail rounds to a 4-byte
-		 * boundary and the readback is shifted by 1-3 bytes.  The
-		 * upload itself is fine, so warn but don't abort.
+		 * If the size is not a multiple of 4 (488193 bytes for
+		 * brcmfmac43455-sdio.bin) the tail read is rounded and the
+		 * readback is shifted.  Warn only.
 		 */
 		device_printf(sc->sc_dev,
 		    "firmware TAIL mismatch (likely SDIO alignment with "
@@ -1891,10 +1586,7 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	    "firmware upload verified: head=0x%08x tail=0x%08x rstvec=0x%08x\n",
 	    head[0], tail[3], head[0]);
 
-	/*
-	 * NVRAM lives at (ram_base + ramsize - nvram_len) per Linux
-	 * brcmfmac convention.
-	 */
+	/* NVRAM goes at ram_base + ramsize - nvram_len, as in Linux. */
 	{
 		uint8_t *nvbuf;
 		size_t nvcap = (size_t)nvram_blob->datasize + 16;
@@ -1911,8 +1603,10 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 			err = EINVAL;
 			goto out;
 		}
-		/* stripped blob ends with the token; place it so the
-		 * token lands at ram_base + ramsize - 4. */
+		/*
+		 * The packed blob ends with the token; place it so the
+		 * token is at ram_base + ramsize - 4.
+		 */
 		nvram_addr = r->ram_base + ramsize_43455 - nvlen;
 		err = bwfm_sdio_socram_write(sc, nvram_addr, nvbuf, nvlen);
 		if (err != 0) {
@@ -1931,9 +1625,8 @@ bwfm_sdio_load_firmware_now(struct bwfm_sdio_softc *sc, bool do_upload)
 	}
 
 	/*
-	 * No NVRAM pointer seed or firmware patch is needed: with the
-	 * NVRAM at the real end of RAM (see BWFM_43455_RAM_SIZE) the
-	 * firmware finds it by itself, as it does under Linux.
+	 * With the NVRAM at the real end of RAM the firmware finds it by
+	 * itself, so no pointer seed or patch is needed.
 	 */
 
 	device_printf(sc->sc_dev,
@@ -1950,13 +1643,10 @@ out:
 }
 
 /*
- * bwfm_chip ops adapter: the bus-agnostic chip layer does its register
- * access through the backplane window helpers.  read32 returns
- * 0xFFFFFFFF on failure, the value Linux's sdio_readl returns on error
- * and chip.c checks as READ_FAILED; write32 ignores errors.  prepare
- * wraps buscoreprep so a fresh caller can put the chip in ALPAvail
- * before any indirect read.  activate clears the SDIO core interrupts
- * and writes the rstvec to chip address 0.
+ * bwfm_chip ops over the backplane window.  read32 returns 0xFFFFFFFF
+ * on failure, as Linux sdio_readl does; write32 ignores errors.  prepare
+ * runs buscoreprep; activate clears the SDIO core interrupts and writes
+ * the reset vector to address 0.
  */
 static uint32_t
 bwfm_sdio_chip_read32(void *ctx, uint32_t addr)
@@ -1969,7 +1659,7 @@ bwfm_sdio_chip_read32(void *ctx, uint32_t addr)
 	return (v);
 }
 
-/* write a 32-bit word to a chip address */
+/* Write a 32-bit word to a chip address. */
 static void
 bwfm_sdio_chip_write32(void *ctx, uint32_t addr, uint32_t val)
 {
@@ -1978,7 +1668,7 @@ bwfm_sdio_chip_write32(void *ctx, uint32_t addr, uint32_t val)
 	(void)bwfm_sdio_bp_write32(sc, addr, val);
 }
 
-/* get the chip backplane ready to probe */
+/* Get the chip backplane ready to probe. */
 static int
 bwfm_sdio_chip_prepare(void *ctx)
 {
@@ -1987,7 +1677,7 @@ bwfm_sdio_chip_prepare(void *ctx)
 	return (bwfm_sdio_buscoreprep(sc));
 }
 
-/* clear SDIO interrupts and start the ARM core */
+/* Clear SDIO interrupts and start the ARM core. */
 static void
 bwfm_sdio_chip_activate(void *ctx, struct bwfm_chip *pub,
     uint32_t rstvec)
@@ -1996,10 +1686,9 @@ bwfm_sdio_chip_activate(void *ctx, struct bwfm_chip *pub,
 	struct bwfm_chip_core *sdio_core;
 
 	/*
-	 * Mirror Linux brcmf_sdio_buscore_activate (sdio.c): clear all
-	 * SDIO-core interrupts before releasing the ARM.  Without this,
-	 * stale host intrs at fw startup can drive SDPCM to feed the dongle
-	 * before fw is ready.
+	 * Clear all SDIO core interrupts before releasing the ARM, as Linux
+	 * brcmf_sdio_buscore_activate() does.  Stale interrupts can start
+	 * SDPCM traffic before the firmware is ready.
 	 */
 	sdio_core = bwfm_chip_get_core(pub, BCMA_CORE_SDIO_DEV);
 	if (sdio_core != NULL) {
@@ -2019,12 +1708,9 @@ static const struct bwfm_chip_ops bwfm_sdio_chip_ops = {
 };
 
 /*
- * Lazy chip-object init.  Caller must hold sc_chip_sx.  Idempotent.
- * Assumes the chip is already in ALPAvail (buscoreprep has run).
- * Only the
- * chipcommon core at SI_ENUM_BASE_DEFAULT (0x18000000 on every
- * supported BCM43xxx) is registered here; the EROM walk is done later
- * by bwfm_chip_walk_erom.
+ * Create the chip object if needed.  Called with sc_chip_sx held; the
+ * chip must be on ALP already.  Only chipcommon at 0x18000000 is
+ * registered here; bwfm_chip_walk_erom finds the rest.
  */
 static int
 bwfm_sdio_chip_ensure(struct bwfm_sdio_softc *sc)
@@ -2033,7 +1719,7 @@ bwfm_sdio_chip_ensure(struct bwfm_sdio_softc *sc)
 
 	if (sc->sc_chip_ready)
 		return (0);
-	/* drop the cores from before a power cut or a failed probe */
+	/* Drop cores left from a power cut or a failed probe. */
 	bwfm_chip_free(&sc->sc_chip);
 	bwfm_chip_init(&sc->sc_chip, &bwfm_sdio_chip_ops, sc);
 	err = bwfm_chip_add_core(&sc->sc_chip, 0x800 /* BCMA_CORE_CHIPCOMMON */,
@@ -2059,22 +1745,12 @@ bwfm_sdio_chip_ensure(struct bwfm_sdio_softc *sc)
 	return (0);
 }
 
-/* ------------------------------------------------------------------
- * CR4 halt + release.  The EROM walker is in bwfm_chip.c
- * (bwfm_chip_walk_erom); this code consumes the (id, base, wrap) tuples
- * it discovers and drives the CR4-specific wrap-register sequence.
- *
- * Halt sequence: read current IOCTL, keep only CPUHALT, do the
- * resetcore trio (prereset / reset+RESET_CTL / postreset).  Leaves
- * the core in reset with CPUHALT asserted so the next reset release
- * stays at the reset vector instead of resuming the boot ROM.  After
- * halt, the CR4's TCM (tightly-coupled memory) is accessible from
- * the host for firmware upload.
- *
- * Release sequence: write the firmware's reset vector to chip[0],
- * deassert RESET_CTL, clear CPUHALT: CR4 then fetches from chip[0]
- * and branches into the loaded firmware.
- * ------------------------------------------------------------------ */
+/*
+ * CR4 halt and release.  The EROM walk is in bwfm_chip.c.  Halt leaves
+ * the core in reset with CPUHALT set, so the TCM can be loaded and the
+ * core does not rerun the boot ROM.  Release writes the reset vector to
+ * address 0 and clears RESET_CTL and CPUHALT.
+ */
 
 /* Forget the driver's view of the chip after a reset or power down. */
 static void
@@ -2097,31 +1773,11 @@ bwfm_sdio_chip_went_down(struct bwfm_sdio_softc *sc, bool power_cut)
 }
 
 /*
- * SDIO-spec chip soft-reset (CCCR offset 0x06 bit 3 = RES, SDIO 3.0).
- *
- * Writing 1 to CCCR.CTL.RES puts the chip into its idle state: CCCR/FBR
- * registers reset to defaults, RCA is dropped, all functions disabled,
- * and the chip's internal silicon goes through its normal cold-boot
- * initialisation: on Broadcom 43xxx the boot ROM re-runs and the PMU
- * latches return to factory state.  Per the spec, the host MUST then
- * re-init the card with CMD5 / CMD3 / CMD7 to re-establish the SDIO
- * session.  None of that costs us a physical power cycle, and unlike
- * WL_REG_ON toggling, it works on any platform (USB-attached, eMMC-only
- * SoCs that have no firmware GPIO mailbox, etc.).
- *
- * Race safety: sc_chip_sx serialises this routine against every
- * concurrent chip-side operation (read_chipid_now).  We take it
- * exclusive across the whole sequence so an interrupting CMD52 from
- * another path can't sneak in between the
- * CCCR.RES write and the CMD7 reselect and address a phantom RCA.
- *
- * After this returns successfully, the chip is in a freshly-booted
- * silicon state but with a new RCA (likely the same numeric value the
- * mmc layer originally negotiated, but treat it as opaque).  sc_sbwad
- * is cleared so the next set_backplane writes all three SBADDR bytes
- * unconditionally.  Callers that depend on F1 being enabled or KSO
- * being asserted must re-do those steps: the chip lost that state
- * along with CCCR.
+ * Soft-reset the card through CCCR.CTL.RES (0x06 bit 3), then
+ * re-initialise it with CMD5, CMD3 and CMD7.  The Broadcom boot ROM
+ * reruns and the PMU returns to its reset state, with no power cycle.
+ * Holds sc_chip_sx exclusive throughout.  The card may come back with a
+ * new RCA; sc_sbwad is cleared, and callers must redo F1 enable and KSO.
  */
 #ifdef BWFM_SDIOB
 /* sdiob resets the card and brings it back; see sdio_if.m. */
@@ -2167,17 +1823,14 @@ bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 	    "soft-reset: CCCR.CTL.RES + CMD5/CMD3/CMD7 re-handshake\n");
 
 	/*
-	 * 1. CCCR.CTL.RES: chip enters idle state.  Don't gate on the
-	 * write succeeding cleanly: some chips reset DURING the response
-	 * window and the host sees CRC errors that we should ignore.
+	 * 1. Set CCCR.CTL.RES.  Ignore the result: some chips reset
+	 * during the response and the host sees a CRC error.
 	 */
 	(void)sdio_cccr_write_byte(sc->sc_dev, SD_IO_CCCR_CTL, CCCR_CTL_RES);
 	/*
-	 * The reset also puts the card's bus back to 1-bit at default
-	 * speed within 8 clocks of the response (SDIO spec 3.00, section
-	 * 12.2 and CCCR 07h).  Match the host now, or a bus that
-	 * bwfm_sdio_bus_speedup raised earlier garbles every data
-	 * transfer that follows; the speed-up runs again after the reset.
+	 * The reset also returns the card bus to 1 bit at default speed
+	 * (SDIO spec 3.00, 12.2 and CCCR 07h).  Match the host now; the
+	 * speed-up runs again later.
 	 */
 	{
 		int clk = mmcbr_get_clock(mmcbus);
@@ -2190,16 +1843,10 @@ bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 	}
 	pause("bwfmrst", hz / 100);	/* ~10 ms for the chip to settle */
 
-	/*
-	 * 2. Host-side cached state is now stale: the chip dropped its
-	 * backplane window register set when it reset.  Clear sc_sbwad so
-	 * the next set_backplane triggers a cold reprogram.
-	 */
+	/* 2. The backplane window was reset; force a full reprogram. */
 	sc->sc_sbwad = 0;
 
-	/*
-	 * 3. CMD5 with arg=0: probe.  Card responds with its OCR.
-	 */
+	/* 3. CMD5 with arg 0: the card returns its OCR. */
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.opcode = SD_IO_SEND_OP_COND;
 	cmd.arg = 0;
@@ -2212,10 +1859,7 @@ bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 	}
 	ocr = cmd.resp[0] & 0xffffff;
 
-	/*
-	 * 4. CMD5 with our OCR: request power-on at the negotiated
-	 * voltage range.  Loop until the chip clears the busy bit.
-	 */
+	/* 4. CMD5 with the OCR until the card clears busy. */
 	for (i = 0; i < 100; i++) {
 		memset(&cmd, 0, sizeof(cmd));
 		cmd.opcode = SD_IO_SEND_OP_COND;
@@ -2236,9 +1880,7 @@ bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 		return (EIO);
 	}
 
-	/*
-	 * 5. CMD3: chip publishes a new RCA.
-	 */
+	/* 5. CMD3: the card publishes a new RCA. */
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.opcode = SD_SEND_RELATIVE_ADDR;
 	cmd.arg = 0;
@@ -2251,10 +1893,7 @@ bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 	}
 	new_rca = (uint16_t)(cmd.resp[0] >> 16);
 
-	/*
-	 * 6. CMD7: select the new RCA so subsequent CMD52/53 land at
-	 * the right chip.
-	 */
+	/* 6. CMD7: select the new RCA. */
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.opcode = MMC_SELECT_CARD;
 	cmd.arg = (uint32_t)new_rca << 16;
@@ -2267,12 +1906,7 @@ bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 		return (EIO);
 	}
 
-	/*
-	 * 7. Update sdio_bus_ivars so any future kldunload+kldload (or
-	 * sdio_attach reselect) sees the current RCA.  CMD52 itself is
-	 * implicitly addressed to the currently-selected card and doesn't
-	 * carry RCA in its argument, but other consumers of sbi_rca do.
-	 */
+	/* 7. Store the new RCA in sdio_bus_ivars for other users of sbi_rca. */
 	sbi->sbi_rca = new_rca;
 
 	device_printf(sc->sc_dev,
@@ -2284,30 +1918,11 @@ bwfm_sdio_chip_soft_reset(struct bwfm_sdio_softc *sc)
 #endif
 
 /*
- * Release the ARM-CR4 core so it begins executing the firmware we
- * just uploaded to SOCRAM.  Native port of brcmf_chip_cr4_set_active
- * + brcmf_chip_ai_resetcore (Linux brcmfmac/chip.c) + the activate
- * step from brcmf_sdio_buscore_activate (sdio.c).
- *
- * Sequence (per Linux, called as resetcore(cr4, prereset=CPUHALT,
- * reset=0, postreset=0)):
- *
- *   1. write reset vector (= first 4 bytes of firmware blob in
- *      SOCRAM) to chip address 0; the chip's boot ROM jumps there
- *      when CR4 comes out of reset.
- *   2. ai_coredisable: pre-configure IOCTL with HALT|FGC|CLK,
- *      assert RESET_CTL, then write IOCTL with FGC|CLK (HALT
- *      cleared so CR4 starts as soon as reset drops).
- *   3. clear RESET_CTL (write 0, poll until it sticks).
- *   4. final IOCTL = postreset|CLK = CLK only (drop FGC; CR4 now
- *      runs on regular gated clock).
- *
- * Pre-condition: firmware + NVRAM already uploaded by load_firmware.
- * Without that the CR4 branches to garbage and the chip wedges.
- *
- * Post-condition: CR4 is fetching from SOCRAM; the firmware later
- * publishes its sdpcm_shared pointer, which bwfm_sdio_poll_boot_done
- * waits for.
+ * Release the CR4 to run the uploaded firmware, as Linux
+ * brcmf_chip_cr4_set_active() and brcmf_sdio_buscore_activate(): write
+ * the reset vector (first word of the firmware) to address 0, then
+ * reset the core with CPUHALT cleared.  The firmware must be loaded
+ * first.  It later publishes sdpcm_shared for bwfm_sdio_poll_boot_done.
  */
 static int
 bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
@@ -2322,12 +1937,9 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 	sx_assert(&sc->sc_chip_sx, SA_XLOCKED);
 
 	/*
-	 * Look up the chip recipe to know where the firmware lives.
-	 * Re-read CC.CHIPID via the backplane window we set up earlier;
-	 * if a soft-reset happened between load_firmware and now we'd
-	 * be working against a fresh chip with empty SOCRAM, which we
-	 * detect by reading the reset vector and refusing to proceed
-	 * if it looks unreasonable.
+	 * Read CC.CHIPID again to find the recipe.  A soft reset since
+	 * load_firmware leaves RAM empty; the reset vector check below
+	 * catches that.
 	 */
 	err = bwfm_sdio_bp_read32(sc, BWFM_CC_CORE_BASE + BWFM_CC_CHIPID,
 	    &chipid);
@@ -2346,8 +1958,7 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 	err = bwfm_sdio_chip_ensure(sc);
 	if (err != 0)
 		return (err);
-	/* EROM walk may already have been done by halt_cr4_now; only walk
-	 * if the chip layer doesn't yet have a CR4 core registered. */
+	/* halt_cr4_now may have walked the EROM already. */
 	cr4 = bwfm_chip_get_core(&sc->sc_chip, BCMA_CORE_ARM_CR4);
 	if (cr4 == NULL) {
 		err = bwfm_chip_walk_erom(&sc->sc_chip);
@@ -2366,11 +1977,7 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 	}
 	cr4_wrap = cr4->wrap;
 
-	/*
-	 * Reset vector = first 4 bytes of firmware in SOCRAM.  If the
-	 * upload landed cleanly this is the entry-point branch the
-	 * Cortex-R4 will take on first instruction fetch.
-	 */
+	/* The reset vector is the first word of the firmware. */
 	err = bwfm_sdio_bp_read32(sc, r->ram_base, &rstvec);
 	if (err != 0) {
 		device_printf(sc->sc_dev,
@@ -2390,10 +1997,8 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 	    chip_id, chip_rev, cr4_wrap, rstvec);
 
 	/*
-	 * bwfm_chip_cr4_set_active writes rstvec to chip[0] via the
-	 * transport's activate hook, then runs the AI resetcore with
-	 * prereset=CPUHALT / reset=0 / postreset=0 so the CR4 comes out of
-	 * reset clean and starts fetching at chip[0].
+	 * Write rstvec to address 0 and reset the CR4 with prereset
+	 * CPUHALT, reset 0, postreset 0.
 	 */
 	err = bwfm_chip_cr4_set_active(&sc->sc_chip, rstvec);
 	if (err != 0) {
@@ -2410,12 +2015,9 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 	    "(expected 0x%08x)\n", ioctl_final, BCMA_IOCTL_CLK);
 
 	/*
-	 * Unblock the firmware clock.  During upload the backplane is
-	 * held on FORCE_ALP | FORCE_HW_CLKREQ_OFF for stability.  Leave
-	 * it locked and the now-running firmware's hardware HT requests
-	 * are ignored, so it stalls in early init and never publishes
-	 * sdpcm_shared.  Clear the force bits and ask for HT so the PMU
-	 * services the firmware's clock requests.
+	 * Drop the FORCE_ALP and FORCE_HW_CLKREQ_OFF lock held during the
+	 * upload and ask for HT.  While locked, the firmware's HT requests
+	 * are ignored and it stalls before publishing sdpcm_shared.
 	 */
 	err = bwfm_sdio_request_ht_clock(sc);
 	if (err != 0)
@@ -2431,14 +2033,10 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 	}
 
 	/*
-	 * Give the firmware 200 ms to start, then sample signs of life:
-	 *   - CHIPCLKCSR (F1 @ 0x1000E): goes from ALP-only (~0x42) to
-	 *     HT_AVAIL (0xC2) once the firmware requests HT
-	 *   - chip[0x25fffc]: the sdpcm_shared_ptr slot, which holds the
-	 *     NVRAM length token (0xfe4b01b4) until the firmware's SDPCM
-	 *     init overwrites it
-	 *   - chip[ram_base + 0xb0000]: in the firmware's heap/stack, so
-	 *     non-zero means CR4 is writing memory
+	 * After 200 ms check for signs of life:
+	 *   CHIPCLKCSR (F1 0x1000E): ~0x42 (ALP) becomes 0xC2 (HT_AVAIL)
+	 *   chip[0x25fffc]: NVRAM token 0xfe4b01b4 until SDPCM init
+	 *   chip[ram_base + 0xb0000]: firmware heap, nonzero once used
 	 */
 	{
 		uint8_t clkcsr = 0;
@@ -2468,16 +2066,8 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 	}
 
 	/*
-	 * F2 SDPCM data path bring-up.  Once CR4 is executing and the
-	 * post-release indicators look healthy (HT_AVAIL or SOCRAM
-	 * activity), enable SDIO function 2 via CCCR.IOEn and poll
-	 * CCCR.IORx until the F2 bit reports ready.  fw lights the
-	 * F2 backend asynchronously after CR4 release, typically within
-	 * a few ms; we give it up to 500 ms.
-	 *
-	 * After this returns 0 the F2 device_t plumbed earlier (see
-	 * bwfm_sdio_f2_attach) is the live transport for SDPCM control
-	 * and data frames.
+	 * Enable F2 in CCCR.IOEn and poll CCCR.IORx for it.  The firmware
+	 * brings F2 up a few ms after the CR4 release; allow 500 ms.
 	 */
 	if (sc->sc_f2_dev != NULL && !sc->sc_f2_enabled) {
 		uint8_t io_en = 0, io_rdy = 0;
@@ -2540,11 +2130,10 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 					    "after %d ms, FBR2.IOBLKSZ=%u)\n",
 					    io_en, io_rdy, j * 10, f2_blksize);
 					/*
-					 * Arm the periodic SDIO watchdog now
-					 * that F2 is live.  Linux fires this
-					 * every 10 ms; without it BCM43455 fw
-					 * tears down assoc when it sees no
-					 * host SDIO traffic.
+					 * Start the watchdog now that F2
+					 * is up.  BCM43455 firmware drops
+					 * the association without host
+					 * SDIO traffic.
 					 */
 					callout_reset(&sc->sc_wd_callout,
 					    MSEC_2_TICKS(
@@ -2567,9 +2156,8 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 	}
 
 	/*
-	 * The firmware waits for these last writes before it finishes
-	 * coming up: tell it which signals we want and that the host is
-	 * ready.
+	 * The firmware finishes coming up after these writes: the
+	 * interrupt mask and the host-ready mailbox.
 	 */
 	(void)bwfm_sdio_bp_write32(sc, 0x18004024u, 0x200000f0u);	/* hostintmask */
 	(void)bwfm_sdio_bp_write32(sc, 0x18004048u, 0x00040000u);	/* tosbmailboxdata */
@@ -2585,16 +2173,9 @@ bwfm_sdio_release_cr4_now(struct bwfm_sdio_softc *sc)
 }
 
 /*
- * BCDC iovar wrappers.  Hide the SDPCM TX/RX dance behind a small
- * (name, value) API so callers don't have to spell out the CMD53 +
- * mbuf bookkeeping for every iovar.
- *
- * Locking: caller MUST hold sc->sc_chip_sx exclusive across the call.
- * The wrapper drains any stale CONTROL responses before TX so a late
- * reply from a previous iovar doesn't get returned to this caller.
- *
- * Reqid: each call bumps st->bcdc_reqid so back-to-back iovars do not
- * collide on the wire, and the reply is matched on its dcmd ID below.
+ * BCDC iovar wrappers over SDPCM.  Called with sc_chip_sx held
+ * exclusive.  Stale control replies are drained before sending, and
+ * each call bumps bcdc_reqid so the reply can be matched by its id.
  */
 static int bwfm_sdio_iovar_xfer_once(struct bwfm_sdio_softc *, uint8_t *,
     size_t, struct mbuf **);
@@ -2609,7 +2190,7 @@ bwfm_sdio_iovar_xfer(struct bwfm_sdio_softc *sc, uint8_t *req, size_t reqlen,
 	int err;
 
 	*respp = NULL;
-	/* Count as in flight, so teardown waits for us. */
+	/* Count as in flight so teardown waits for it. */
 	mtx_lock(&bsc->sc_ctl_mtx);
 	if (bsc->sc_dying) {
 		mtx_unlock(&bsc->sc_ctl_mtx);
@@ -2653,24 +2234,19 @@ bwfm_sdio_iovar_xfer_once(struct bwfm_sdio_softc *sc, uint8_t *req,
 	if (reqlen < sizeof(struct bwfm_bcdc_dcmd))
 		return (EINVAL);
 
-	/* Snapshot the reqid we put on the wire so we can match the reply. */
+	/* Save the reqid sent, to match the reply. */
 	memcpy(&req_flags, req + 8, sizeof(req_flags));
 	req_flags = le32toh(req_flags);
 	req_id = (uint16_t)((req_flags >> BWFM_BCDC_DCMD_ID_SHIFT) &
 	    BWFM_BCDC_DCMD_ID_MASK);
 
 	/*
-	 * Serialise against bs_pump_rx (the fmop_scan_start poller)
-	 * and against other in-flight iovar_xfer calls.  Both paths
-	 * call bwfm_sdpcm_rx_frames against the same F2 FIFO; two
-	 * concurrent readers interleave packet bytes and corrupt
-	 * the SDPCM state machine.  sc_chip_sx is SX_RECURSE so a
-	 * caller that already holds it can re-enter without
-	 * deadlocking.
+	 * One reader of the F2 FIFO at a time: bs_pump_rx and other
+	 * iovar_xfer calls also read it.  sc_chip_sx is SX_RECURSE.
 	 */
 	sx_xlock(&sc->sc_chip_sx);
 
-	/* Drain any leftover CONTROL response from a previous call. */
+	/* Drain a leftover control reply from an earlier call. */
 	mtx_lock(&st->sp_lock);
 	while ((resp = st->ctrl_resp) != NULL) {
 		st->ctrl_resp = resp->m_nextpkt;
@@ -2685,33 +2261,23 @@ bwfm_sdio_iovar_xfer_once(struct bwfm_sdio_softc *sc, uint8_t *req,
 		return (err);
 
 	/*
-	 * Poll the F2 FIFO until we see a CONTROL response whose reqid
-	 * matches the one we sent.  The BCM43455 0xff-swhdr fallback in
-	 * bwfm_sdpcm_rx_frames can misclassify other frames as CONTROL,
-	 * and a slow ack to a prior request can still be in the ctrl
-	 * queue despite the drain above (e.g. the firmware replying to
-	 * the previous iovar after it timed out).  Linux brcmfmac matches
-	 * the reqid too; without it a stale mbuf's first 16 bytes would
-	 * be parsed as a dcmd header and reported as a garbage firmware
-	 * error status.
+	 * Poll the F2 FIFO for a control reply with the reqid sent, as
+	 * Linux does.  The BCM43455 0xff-swhdr fallback in
+	 * bwfm_sdpcm_rx_frames can mark other frames as CONTROL, and a late
+	 * reply to an earlier, timed out request can still be queued.
 	 */
 	/*
-	 * 100 x ~50 ms, about 5 s.  Linux SDIO waits 2.5 s for a dcmd reply
-	 * (DCMD_RESP_TIMEOUT in sdio.c); we allow longer for join, since
-	 * the "join" iovar / SET_SSID dcmd doesn't ack until the chip has
-	 * finished off-channel auth+assoc, which can take 100s of ms on a
-	 * busy 2.4 GHz band.  The long timeout doesn't starve the
-	 * watchdog because sc_chip_sx is dropped between polls.
+	 * 100 x ~50 ms, about 5 s.  Linux waits 2.5 s (DCMD_RESP_TIMEOUT),
+	 * but "join" and SET_SSID reply only after auth and assoc, which
+	 * can take hundreds of ms on a busy band.  sc_chip_sx is dropped
+	 * between polls, so the watchdog still runs.
 	 */
 	resp = NULL;
 	{
 		/*
-		 * Bounded stale-response handling.  On BCM43455 the
-		 * 0xff-swhdr fallback in bwfm_sdpcm_rx_frames can
-		 * misclassify an event frame as CONTROL, and the same
-		 * stale id then comes back on every poll.  Log it once
-		 * and fail fast if it repeats, rather than spending the
-		 * whole timeout on it.
+		 * The 0xff-swhdr fallback can mark an event frame as
+		 * CONTROL, and the same stale id then comes back on every
+		 * poll.  Log it once and fail fast if it repeats.
 		 */
 		uint16_t last_stale_id = 0;
 		u_int same_id_repeats = 0;
@@ -2739,11 +2305,9 @@ bwfm_sdio_iovar_xfer_once(struct bwfm_sdio_softc *sc, uint8_t *req,
 			if (resp_id == req_id)
 				break;
 			/*
-			 * Stale id.  Log once per call for this id, and
-			 * if the same id comes back 4 times in a row,
-			 * bail early: the SDPCM parser has a stuck
-			 * frame and waiting out the 5 s window won't
-			 * help.
+			 * Stale id.  Log once; if the same id comes back 4
+			 * times in a row the parser has a stuck frame, so
+			 * give up.
 			 */
 			if (resp_id != last_stale_id) {
 				last_stale_id = resp_id;
@@ -2782,22 +2346,16 @@ bwfm_sdio_iovar_xfer_once(struct bwfm_sdio_softc *sc, uint8_t *req,
 }
 
 /*
- * EVENT channel callback installed at sc_sdpcm allocation time.
- * Decodes the event code + status + reason + flags and prints a
- * single dmesg line per event.  Events reach net80211 through the
- * raw-EVENT path (bwfm_sdio_event_rx) instead.
- *
- * Called with no locks held (rx_frames doesn't hold sp_lock at
- * dispatch time).  Must be brief: see the prototype contract.
+ * Event channel callback: decode and log one line per event.  Events
+ * reach net80211 through bwfm_sdio_event_rx instead.  Called with no
+ * locks held; keep it short.
  */
 static const char *
 bwfm_sdio_event_name(uint32_t code)
 {
 	/*
-	 * Codes follow Linux brcmfmac fweh.h enum brcmf_fweh_event_code
-	 * (BRCMF_ENUM_DEF macro list), with some names shortened.
-	 * Codes 76, 80 and 124 are not in Linux's list.  Keep in sync
-	 * when porting.
+	 * Codes from Linux brcmfmac fweh.h enum brcmf_fweh_event_code,
+	 * some names shortened.  76, 80 and 124 are not in Linux.
 	 */
 	switch (code) {
 	case 0:				return "SET_SSID";
@@ -2863,9 +2421,8 @@ bwfm_sdio_event_name(uint32_t code)
 }
 
 /*
- * Decode and print a single ESCAN_RESULT event's BSS info.  fw v0
- * blob: bwfm_escan_results header + single bwfm_bss_info entry.
- * Multi-byte fields little-endian on the wire.
+ * Log the BSS in one ESCAN_RESULT event: a bwfm_escan_results header
+ * and one bwfm_bss_info, little-endian.
  */
 static void
 bwfm_sdio_print_escan_result(struct bwfm_sdio_softc *sc, uint32_t status,
@@ -2908,22 +2465,14 @@ bwfm_sdio_print_escan_result(struct bwfm_sdio_softc *sc, uint32_t status,
 }
 
 /*
- * Raw-EVENT callback: wraps the BCDC-prefixed SDPCM body in an mbuf
- * and hands it to bwfm_rx_frame, which decodes the BWFM event
- * encapsulation and routes to bwfm_handle_event (scan results -> ic
- * scan cache, link state -> vap newstate, etc.).
- *
- * Only fires after net80211 is attached.  Before ic_attached, the
- * decoded event_cb still prints to dmesg so the diagnostic path
- * remains useful.
+ * Raw event callback: wrap the BCDC body in an mbuf and queue it for
+ * bwfm_rx_frame.  Only after net80211 is attached; before that,
+ * event_cb still logs the events.
  */
 /*
- * Worker that drains the per-sc event queue and hands each mbuf to
- * bwfm_rx_frame.  Runs on a dedicated taskqueue thread, never in the
- * SDPCM rx context, so bwfm_rx_frame's re-entrant net80211 calls
- * (ieee80211_input_all, ieee80211_new_state, taskqueue enqueues)
- * don't run inside the chip_sx thread driving the scan poll loop.
- * Mirrors Linux brcmfmac's event_worker workqueue split.
+ * Pass queued events to bwfm_rx_frame from a taskqueue thread, so its
+ * net80211 calls do not run inside the thread holding sc_chip_sx.  As
+ * Linux brcmfmac's event_worker.
  */
 /*
  * Event delivery switch, on by default.  Set to 0 to drop events
@@ -2934,7 +2483,7 @@ SYSCTL_INT(_dev, OID_AUTO, bwfm_evrx_deliver, CTLFLAG_RWTUN,
     &bwfm_sdio_evrx_deliver, 0,
     "1 = SDIO event rx worker calls bwfm_rx_frame (default); 0 = drop");
 
-/* deferred task that pushes rx frames up the stack */
+/* Deferred task that passes rx frames up the stack. */
 static void
 bwfm_sdio_event_rx_worker(void *arg, int pending __unused)
 {
@@ -2958,7 +2507,7 @@ bwfm_sdio_event_rx_worker(void *arg, int pending __unused)
 	}
 }
 
-/* queue a received raw frame for the worker */
+/* Queue a received raw frame for the worker. */
 static void
 bwfm_sdio_event_rx(void *arg, const void *body, size_t paylen,
     bool event_chan)
@@ -2969,11 +2518,8 @@ bwfm_sdio_event_rx(void *arg, const void *body, size_t paylen,
 	if (!sc->bus_sc.sc_ic_attached)
 		return;
 	/*
-	 * bwfm_rx_frame -> bwfm_handle_event reads `p + evpos` with
-	 * `p = mtod(m, uint8_t *)`: assumes the mbuf data is one
-	 * contiguous run.  Cap at MCLBYTES and use m_getcl so we
-	 * always get a single 2 KB cluster.  BCM43455 events stay
-	 * well under 2 KB (the largest are around 530 B).
+	 * bwfm_handle_event needs contiguous data, so use one cluster.
+	 * BCM43455 events are at most about 530 bytes.
 	 */
 	if (paylen == 0 || paylen > MCLBYTES)
 		return;
@@ -2999,7 +2545,7 @@ bwfm_sdio_event_rx(void *arg, const void *body, size_t paylen,
 	taskqueue_enqueue(sc->sc_event_rx_tq, &sc->sc_event_rx_task);
 }
 
-/* log a decoded firmware event */
+/* Log a decoded firmware event. */
 static void
 bwfm_sdio_event_handler(void *arg, const struct bwfm_event_msg *msg,
     const void *data, size_t datalen)
@@ -3025,8 +2571,8 @@ bwfm_sdio_event_handler(void *arg, const struct bwfm_event_msg *msg,
 }
 
 /*
- * Drop the rest of a frame the SDPCM layer gave up on.
- * Runs from the receive pump, which holds sc_chip_sx.
+ * Drop the rest of a frame the SDPCM layer gave up on.  Called from the
+ * receive pump with sc_chip_sx held.
  */
 static void
 bwfm_sdio_rxfail(void *arg)
@@ -3053,12 +2599,10 @@ bwfm_sdio_rxfail(void *arg)
 }
 
 /*
- * Recover from a frame write to F2 that failed part way.  The card is
- * left in its transfer state waiting for the rest of the data, and
- * every later command times out until it is taken out of it.  The SDIO
- * specification (3.00, 4.9 and table 6-1) gives the way out: write the
- * function number to the I/O Abort register of the CCCR.  Then the chip
- * is told to throw away the part of the frame it holds, as Linux
+ * Recover from an F2 frame write that failed part way.  The card waits
+ * for the rest of the data and every later command times out.  Write the
+ * function number to the CCCR I/O Abort register (SDIO 3.00, 4.9 and
+ * table 6-1), then tell the chip to drop the partial frame, as Linux
  * brcmf_sdio_txfail does.
  */
 static void
@@ -3086,7 +2630,7 @@ bwfm_sdio_txfail(void *arg)
 	    "(count 0x%02x%02x)\n", hi, lo);
 }
 
-/* make sure the SDPCM state is set up */
+/* Make sure the SDPCM state is set up. */
 static struct bwfm_sdpcm_state *
 bwfm_sdio_iovar_ensure_state(struct bwfm_sdio_softc *sc)
 {
@@ -3106,9 +2650,9 @@ bwfm_sdio_iovar_ensure_state(struct bwfm_sdio_softc *sc)
 }
 
 /*
- * GET a BCDC iovar.  Copies up to outlen bytes of the response payload
- * (the bytes after the 16-byte dcmd header) into out.  Returns 0 on
- * success, errno on transport failure, EIO on fw-side DCMD_ERROR.
+ * GET a BCDC iovar.  Copies up to outlen bytes of the reply payload,
+ * after the 16-byte dcmd header, into out.  Returns 0, an errno on
+ * transport failure, or EIO on a firmware DCMD_ERROR.
  */
 static int
 bwfm_sdio_iovar_get(struct bwfm_sdio_softc *sc, const char *name,
@@ -3180,7 +2724,7 @@ bwfm_sdio_iovar_get(struct bwfm_sdio_softc *sc, const char *name,
 	return (0);
 }
 
-/* free a reply that echoes a request, which may hold key material */
+/* Free a reply that echoes a request; it may hold key material. */
 static void
 bwfm_sdio_m_zfree(struct mbuf *m)
 {
@@ -3192,9 +2736,8 @@ bwfm_sdio_m_zfree(struct mbuf *m)
 }
 
 /*
- * SET a BCDC iovar.  Sends name+value; response payload is discarded
- * (only the dcmd status field is inspected).  Returns 0 on success,
- * errno on transport failure, EIO on fw-side DCMD_ERROR.
+ * SET a BCDC iovar; only the reply status is checked.  Returns 0, an
+ * errno on transport failure, or EIO on a firmware DCMD_ERROR.
  */
 static int
 bwfm_sdio_iovar_set(struct bwfm_sdio_softc *sc, const char *name,
@@ -3252,9 +2795,8 @@ bwfm_sdio_iovar_set(struct bwfm_sdio_softc *sc, const char *name,
 }
 
 /*
- * Send a raw BCDC dcmd (for BWFM_C_UP/DOWN/etc. that aren't iovars).
- * Mirrors bwfm_sdio_iovar_set but uses the raw-dcmd builder.  Caller
- * holds sc_chip_sx exclusive.
+ * Send a raw BCDC dcmd (BWFM_C_UP, BWFM_C_DOWN and others that are not
+ * iovars).  Called with sc_chip_sx held exclusive.
  */
 static int
 bwfm_sdio_dcmd_set(struct bwfm_sdio_softc *sc, uint32_t cmd_id,
@@ -3311,11 +2853,10 @@ bwfm_sdio_dcmd_set(struct bwfm_sdio_softc *sc, uint32_t cmd_id,
 }
 
 /*
- * GET a numbered firmware command (WLC_GET_RSSI and the like): the
- * request carries *lenp bytes of parameters from buf, and the reply
- * overwrites buf, zero-padded to *lenp.  Same exchange as
- * bwfm_sdio_dcmd_set with the GET flag.  Returns 0 on success, errno
- * on transport failure, EIO on fw-side DCMD_ERROR.
+ * GET a numbered firmware command (WLC_GET_RSSI and the like).  The
+ * request carries *lenp bytes of buf; the reply overwrites buf,
+ * zero-padded to *lenp.  Returns 0, an errno on transport failure, or
+ * EIO on a firmware DCMD_ERROR.
  */
 static int
 bwfm_sdio_dcmd_get(struct bwfm_sdio_softc *sc, uint32_t cmd_id, void *buf,
@@ -3382,27 +2923,12 @@ bwfm_sdio_dcmd_get(struct bwfm_sdio_softc *sc, uint32_t cmd_id, void *buf,
 }
 
 /*
- * dev.bwfm.0.net80211_attach=1: bring up the net80211 ifnet.
- *
- * It captures cur_etheraddr into bus_sc.sc_macaddr (bwfm_attach
- * copies this into ic_macaddr), sets bus_sc.sc_dev so bwfm.c has a
- * device handle, and calls bwfm_attach(), which runs
- * ieee80211_ifattach and installs the ic_vap_create / scan / transmit
- * hooks.
- *
- * Trigger after load_firmware + release_cr4 + events_enable + cmd_up.
- */
-/*
- * Poll for the firmware boot-done handshake.
- *
- * After CR4 release the firmware boots; once its SDPCM layer is up it
- * writes the chip address of its sdpcm_shared structure into the last
- * word of RAM (0x25fffc on the 43455).  Until then that slot holds the
- * NVRAM trailer (0xfe4b01b4) or zero.  Poll it for up to ~4 s, then read
- * the sdpcm_shared flags to confirm the firmware is alive and did not
- * trap.  net80211 attach must not run before this: its first BCDC iovar
- * (cur_etheraddr) would block forever on a firmware that never answers.
- * Caller holds sc_chip_sx.
+ * Wait for the firmware to boot.  Once SDPCM is up it writes the address
+ * of its sdpcm_shared into the last word of RAM (0x25fffc on 43455),
+ * which held the NVRAM token (0xfe4b01b4) or zero.  Poll up to ~4 s,
+ * then check the sdpcm_shared flags for a trap.  The first iovar of
+ * net80211 attach blocks if the firmware never answers.  Called with
+ * sc_chip_sx held.
  */
 static int
 bwfm_sdio_poll_boot_done(struct bwfm_sdio_softc *sc)
@@ -3422,9 +2948,8 @@ bwfm_sdio_poll_boot_done(struct bwfm_sdio_softc *sc)
 				continue;
 			}
 			/*
-			 * Versions 1 to 3 are fine: Linux brcmfmac rejects only
-			 * a version newer than it knows, and the BCM43455's
-			 * 7.45.18 firmware publishes version 1.
+			 * Versions 1 to 3 are accepted, as in Linux; 43455
+			 * firmware 7.45.18 publishes version 1.
 			 */
 			if ((flags & BWFM_SDPCM_SHARED_VERSION_MASK) == 0 ||
 			    (flags & BWFM_SDPCM_SHARED_VERSION_MASK) >
@@ -3504,9 +3029,8 @@ bwfm_sdio_net80211_attach_now(struct bwfm_sdio_softc *sc)
 		return (err);
 	}
 	/*
-	 * Bring the firmware to the operating point net80211 expects:
-	 * BWFM_C_UP + event_msgs + country=US + sup_wpa=0 + mpc=0 +
-	 * roam_off=1: as the USB transport does from its attach.
+	 * Set up the firmware as the USB transport does: BWFM_C_UP,
+	 * event_msgs, country US, sup_wpa 0, mpc 0, roam_off 1.
 	 */
 	sx_xlock(&sc->sc_chip_sx);
 	bwfm_runtime_iovars(&sc->bus_sc);
@@ -3579,9 +3103,9 @@ bwfm_sdio_tx_task(void *arg, int pending __unused)
 			continue;
 		}
 		/*
-		 * Wait for the firmware's credit (and for it to lift flow
-		 * control), polling for the frames that carry it.  After about
-		 * a second send anyway rather than stall the queue for good.
+		 * Wait for a firmware credit and for flow control to lift,
+		 * polling for the frames that carry them.  After about a
+		 * second send anyway.
 		 */
 		for (w = 0; w < hz && !bwfm_sdpcm_tx_credit(sc->sc_sdpcm);
 		    w++) {
@@ -3605,7 +3129,7 @@ bwfm_sdio_tx_task(void *arg, int pending __unused)
 	}
 }
 
-/* wait for queued EAPOL frames to be written to the chip */
+/* Wait for queued EAPOL frames to reach the chip. */
 static int
 bwfm_sdio_wait_eapol_drain(struct bwfm_softc *bsc, int timeout_ms)
 {
@@ -3642,7 +3166,7 @@ bwfm_sdio_txdata(struct bwfm_softc *bsc, struct mbuf *m)
 
 	if (m == NULL)
 		return (EINVAL);
-	/* 802.11 from net80211 -> 802.3 for the firmware; see bwfm.c. */
+	/* 802.11 from net80211 to 802.3 for the firmware; see bwfm.c. */
 	if ((err = bwfm_deencap_80211(&m)) != 0) {
 		if (m != NULL)
 			m_freem(m);
@@ -3667,7 +3191,7 @@ bwfm_sdio_txdata(struct bwfm_softc *bsc, struct mbuf *m)
 	return (0);
 }
 
-/* stop the interface */
+/* Stop the interface. */
 static void
 bwfm_sdio_stop(struct bwfm_softc *sc)
 {
@@ -3675,9 +3199,8 @@ bwfm_sdio_stop(struct bwfm_softc *sc)
 }
 
 /*
- * bus_ops bridge: route bwfm.c's iovar/dcmd dispatch through the
- * SDIO transport wrappers.  Casts bwfm_softc back to bwfm_sdio_softc
- * (bus_sc is the first member, so the pointer is identical).
+ * Bus ops for iovars and dcmds.  bus_sc is the first member of
+ * bwfm_sdio_softc, so the pointer cast is safe.
  */
 static int
 bwfm_sdio_bus_iovar_get(struct bwfm_softc *bsc, const char *name,
@@ -3689,12 +3212,11 @@ bwfm_sdio_bus_iovar_get(struct bwfm_softc *bsc, const char *name,
 	if (lenp == NULL)
 		return (EINVAL);
 	err = bwfm_sdio_iovar_get(sc, name, buf, *lenp);
-	/* The SDIO wrapper zero-pads short replies, so *lenp is left as
-	 * the buffer size. */
+	/* The wrapper zero-pads short replies, so *lenp stays as is. */
 	return (err);
 }
 
-/* bus hook to set a firmware variable */
+/* Bus hook to set a firmware variable. */
 static int
 bwfm_sdio_bus_iovar_set(struct bwfm_softc *bsc, const char *name,
     const void *buf, size_t len)
@@ -3703,7 +3225,7 @@ bwfm_sdio_bus_iovar_set(struct bwfm_softc *bsc, const char *name,
 	return (bwfm_sdio_iovar_set(sc, name, buf, len));
 }
 
-/* bus hook to get from a firmware command */
+/* Bus hook to get from a firmware command. */
 static int
 bwfm_sdio_bus_dcmd_get(struct bwfm_softc *bsc, uint32_t cmd, void *buf,
     size_t *lenp)
@@ -3712,7 +3234,7 @@ bwfm_sdio_bus_dcmd_get(struct bwfm_softc *bsc, uint32_t cmd, void *buf,
 	return (bwfm_sdio_dcmd_get(sc, cmd, buf, lenp));
 }
 
-/* bus hook to send a firmware command */
+/* Bus hook to send a firmware command. */
 static int
 bwfm_sdio_bus_dcmd_set(struct bwfm_softc *bsc, uint32_t cmd,
     const void *buf, size_t len)
@@ -3722,20 +3244,15 @@ bwfm_sdio_bus_dcmd_set(struct bwfm_softc *bsc, uint32_t cmd,
 }
 
 /*
- * Periodic watchdog: fires every BWFM_WD_POLL_MS via callout on
- * softclock, then hands off to sc_wd_task on its own thread (sc_wd_tq), which
- * does one SDIO F2 RX pump to keep the bus active and drain any events
- * the ithread missed.  The timer + thread split follows Linux
- * brcmf_sdio_watchdog / brcmf_sdio_bus_watchdog (sdio.c), but Linux
- * does not pump RX there (bus->poll is false) and lets an idle bus
- * sleep.  Without the pump, BCM43455 fw 7.45.18 tears down LINK within
- * milliseconds of ASSOC when it sees no host SDIO activity.
+ * Watchdog callout, every BWFM_WD_POLL_MS.  It queues sc_wd_task on
+ * sc_wd_tq, which drains the F2 rx queue once.  Linux
+ * brcmf_sdio_watchdog does not poll rx and lets the bus sleep, but
+ * BCM43455 firmware 7.45.18 drops the link after ASSOC without host
+ * SDIO activity.
  */
 /*
- * SDIO card interrupt: the chip has something for the host (a frame,
- * a mailbox message).  Called from the host controller's interrupt
- * thread with the card interrupt masked; queue the drain, which
- * re-arms the interrupt when it has serviced the chip.
+ * SDIO card interrupt, from the host controller's interrupt thread with
+ * the interrupt masked.  Queue the drain, which re-arms the interrupt.
  */
 static void
 bwfm_sdio_card_intr(void *arg)
@@ -3746,13 +3263,9 @@ bwfm_sdio_card_intr(void *arg)
 		(void)taskqueue_enqueue(sc->sc_wd_tq, &sc->sc_wd_task);
 #ifdef BWFM_SDIOB
 		/*
-		 * sdiob unmasks the card interrupt when this returns, so
-		 * wait here until the task has serviced the chip.  The wait
-		 * is one task run: the task re-arms a callout, not itself.
-		 * sc_wd_tq is this driver's own queue, so sdiob's handler
-		 * thread can't be the thread the task needs.  Detach
-		 * disables the interrupt before it drains and frees the
-		 * queue.
+		 * sdiob unmasks the interrupt on return, so wait for one
+		 * run of the task, on this driver's own queue.  Detach
+		 * disables the interrupt before draining the queue.
 		 */
 		taskqueue_drain(sc->sc_wd_tq, &sc->sc_wd_task);
 #endif
@@ -3760,10 +3273,8 @@ bwfm_sdio_card_intr(void *arg)
 }
 
 /*
- * Ask for the SDIO card interrupt on functions 1 and 2, as Linux
- * brcmfmac claims both.  Without bus support (sdio_enable_intr fails)
- * receive stays polled by the watchdog alone.  The watchdog keeps
- * running either way, as a fallback for a missed interrupt.
+ * Request the SDIO card interrupt on functions 1 and 2, as Linux does.
+ * If that fails, rx is polled by the watchdog, which runs either way.
  */
 static void
 bwfm_sdio_card_intr_enable(struct bwfm_sdio_softc *sc)
@@ -3797,13 +3308,10 @@ bwfm_sdio_watchdog_callout(void *arg)
 }
 
 /*
- * Answer the firmware's host-mailbox interrupt, as Linux brcmfmac's
- * brcmf_sdio_hostmail() and the intstatus handling in brcmf_sdio_dpc() do:
- * read the reason from TOHOSTMAILBOXDATA, acknowledge with SMB_INT_ACK,
- * clear the interrupt, and track the flow-control state, so that the
- * firmware's mailbox requests are answered and its "stop sending" is
- * honoured.  The driver has no SDIO interrupt handler; the watchdog poll
- * and the TX task call this.  Caller holds sc_chip_sx.
+ * Handle the firmware's host-mailbox interrupt, as Linux
+ * brcmf_sdio_hostmail() and brcmf_sdio_dpc(): read TOHOSTMAILBOXDATA,
+ * ack with SMB_INT_ACK, clear the interrupt and track flow control.
+ * Called from the watchdog and the tx task with sc_chip_sx held.
  */
 static bool
 bwfm_sdio_hostmail(struct bwfm_sdio_softc *sc)
@@ -3820,22 +3328,18 @@ bwfm_sdio_hostmail(struct bwfm_sdio_softc *sc)
 		return (false);
 	if (is & BWFM_I_HMB_FRAME_IND) {
 		/*
-		 * The firmware has frames for the host.  Acknowledge the
-		 * indication before the caller drains the FIFO, as Linux
-		 * brcmf_sdio_dpc does by writing back every pending software
-		 * interrupt bit.  Left set, the BCM43455 stops queueing
-		 * frames for the host, runs out of receive buffers and drops
-		 * what it receives (counters: rxnobuf), unicast replies
-		 * included.
+		 * Frames are waiting.  Ack the indication before the FIFO is
+		 * drained, as brcmf_sdio_dpc does; left set, the BCM43455
+		 * stops queueing frames for the host and drops what it
+		 * receives (rxnobuf).
 		 */
 		clr |= BWFM_I_HMB_FRAME_IND;
 		frames = true;
 	}
 	/*
 	 * "Chip went active" is in the host interrupt mask (0x200000f0)
-	 * and stays set until cleared; left set, it would hold the SDIO
-	 * card interrupt asserted for good.  OpenBSD clears it with the
-	 * software bits on every pass; so do we.
+	 * and holds the card interrupt asserted until cleared.  Clear it
+	 * with the software bits on every pass, as OpenBSD does.
 	 */
 	if (is & BWFM_I_CHIPACTIVE)
 		clr |= BWFM_I_CHIPACTIVE;
@@ -3896,15 +3400,11 @@ bwfm_sdio_watchdog_task(void *arg, int pending __unused)
 		goto rearm;
 	start = sc->sc_sdpcm->rx_frames;
 	/*
-	 * Drain until the firmware has nothing more for us.  The chip
-	 * loads its next frame into the F2 FIFO only after the host has
-	 * read the previous one, so a single pass that stops at the first
-	 * empty read takes about one frame per tick; a broadcast burst
-	 * then outruns it, the chip runs out of receive buffers and drops
-	 * what arrives next (unicast replies included).  Like Linux
-	 * brcmf_sdio_dpc, pump while the frame indication is set: it is
-	 * cleared before each pump, so a frame queued meanwhile sets it
-	 * again.  The first pass always pumps, for the watchdog poll.
+	 * Drain until the firmware has nothing more.  The chip loads its
+	 * next frame into the F2 FIFO only after the previous one is read,
+	 * so one read per tick falls behind a broadcast burst.  As Linux
+	 * brcmf_sdio_dpc, pump while the frame indication is set; it is
+	 * cleared before each pump.  The first pass always pumps.
 	 */
 	sx_xlock(&sc->sc_chip_sx);
 	for (pass = 0; pass < BWFM_WD_MAX_PASSES; pass++) {
@@ -3913,10 +3413,8 @@ bwfm_sdio_watchdog_task(void *arg, int pending __unused)
 		(void)bwfm_sdpcm_rx_frames(sc->sc_sdpcm, sc->sc_f2_dev);
 	}
 	/*
-	 * There is no SDIO card interrupt to wake us (the bus layer's
-	 * sdio_enable_intr is not implemented), so poll faster while
-	 * frames are flowing and fall back to the idle period once a
-	 * tick finds none.
+	 * Poll faster while frames are arriving, and go back to the idle
+	 * period once a tick finds none.
 	 */
 	if (sc->sc_sdpcm->rx_frames != start)
 		next_ms = BWFM_WD_BUSY_POLL_MS;
@@ -3930,7 +3428,7 @@ rearm:
 		    bwfm_sdio_watchdog_callout, sc);
 }
 
-/* bus hook that drains pending rx frames */
+/* Bus hook that drains pending rx frames. */
 static void
 bwfm_sdio_bus_pump_rx(struct bwfm_softc *bsc, int max_ms,
     volatile int *until_clear)
@@ -3943,11 +3441,8 @@ bwfm_sdio_bus_pump_rx(struct bwfm_softc *bsc, int max_ms,
 	if (sc->sc_sdpcm == NULL)
 		return;
 	/*
-	 * Yield-friendly pump.  Each iteration holds sc_chip_sx only
-	 * across the one F2 read, then drops the lock and pause()s for
-	 * 50 ms.  A DELAY() with the sx held would busy-spin the CPU for
-	 * max_ms (up to 3 s on the scan path) and starve every other
-	 * iovar_xfer caller and the kernel watchdog.
+	 * Hold sc_chip_sx only across each F2 read, and pause() 50 ms
+	 * between reads, so other iovar_xfer callers can run.
 	 */
 	for (i = 0; i < iters; i++) {
 		sx_xlock(&sc->sc_chip_sx);
@@ -3973,11 +3468,11 @@ static const struct bwfm_bus_ops bwfm_sdio_bus_ops = {
 	.bs_ht		= true,
 };
 
-/* ------------------------------------------------------------------
- * Newbus glue
- * ------------------------------------------------------------------ */
+/*
+ * Newbus glue.
+ */
 
-/* check whether this card is supported */
+/* Check whether this card is supported. */
 static int
 bwfm_sdio_probe(device_t dev)
 {
@@ -3992,9 +3487,10 @@ bwfm_sdio_probe(device_t dev)
 
 	if (manfid != SDIO_VENDOR_BROADCOM)
 		return (ENXIO);
-	/* Bind to function 1 (backplane) only.  Function 2 (WLAN frame
-	 * FIFO) is bound by the bwfm_sdio_f2 sibling driver; function 3
-	 * (Bluetooth, where present) is out of scope. */
+	/*
+	 * Bind to function 1 (backplane) only.  bwfm_sdio_f2 takes
+	 * function 2; function 3 (Bluetooth) is not driven.
+	 */
 	if (func_num != 1)
 		return (ENXIO);
 	m = bwfm_sdio_lookup(prodid);
@@ -4035,9 +3531,8 @@ bwfm_sdio_attach(device_t dev)
 	sc->bus_sc.sc_bus_ops = &bwfm_sdio_bus_ops;
 
 	/*
-	 * Publish ourselves so the F2 sibling driver (bwfm_sdio_f2) can
-	 * find us when it attaches.  If F2 already attached (uncommon but
-	 * possible), pick up its device_t now.
+	 * Publish the softc for bwfm_sdio_f2.  If F2 attached first, take
+	 * its device_t now.
 	 */
 	bwfm_sdio_global_softc = sc;
 	{
@@ -4064,37 +3559,30 @@ bwfm_sdio_attach(device_t dev)
 	}
 
 	/*
-	 * Serialise all chip-side operations.  Bring-up and the soft reset
-	 * take this exclusive so two paths can't interleave CMD52s and
-	 * leave the chip with a half-programmed backplane window or a
-	 * lost RCA after a mid-sequence soft reset.
+	 * Serialises all chip operations, so two paths cannot interleave
+	 * CMD52s or lose the RCA in the middle of a soft reset.
 	 */
 	sx_init_flags(&sc->sc_chip_sx, "bwfm-chip", SX_RECURSE);
 	sx_init(&sc->sc_ctl_sx, "bwfm-ctlrt");
 
 	/*
-	 * bwfm_softc's sc_mtx / sc_ctl_mtx / sc_ctl_pending are
-	 * "owned by the transport attach" per bwfm.c's contract, so
-	 * they are set up here as the USB transport does in its
-	 * attach.  Otherwise the bwfm_rx_frame -> bwfm_handle_event
-	 * path locks an uninitialised mutex and panics.
+	 * bwfm.c leaves sc_mtx, sc_ctl_mtx and sc_ctl_pending to the
+	 * transport attach, as in the USB transport.
 	 */
 	mtx_init(&sc->bus_sc.sc_mtx, "bwfm", NULL, MTX_DEF);
 	mtx_init(&sc->bus_sc.sc_ctl_mtx, "bwfm-ctl", NULL, MTX_DEF);
 	TAILQ_INIT(&sc->bus_sc.sc_ctl_pending);
 	/*
-	 * Seed the BCDC reqid to 1, as USB does.  reqid 0 is reserved
-	 * for event-shaped noise (bwfm_rxctl drops responses with id=0),
-	 * so a request sent with id 0 would have its reply dropped and
-	 * time out at 5 s.  Every ++sc_bcdc_reqid site also skips 0.
+	 * Start the BCDC reqid at 1, as USB does: bwfm_rxctl drops replies
+	 * with id 0.  Every ++sc_bcdc_reqid also skips 0.
 	 */
 	sc->bus_sc.sc_bcdc_reqid = 1;
 
-	/* EVENT rx delivery taskqueue + queue. */
+	/* Event rx taskqueue and queue. */
 	mtx_init(&sc->sc_event_rx_mtx, "bwfm-evrx", NULL, MTX_DEF);
 	/*
-	 * Room for a full A-MPDU burst (up to 64 frames) several times
-	 * over: the SDIO reader can drain faster than the worker delivers.
+	 * Room for several full A-MPDU bursts (64 frames each); the SDIO
+	 * reader can outrun the worker.
 	 */
 	mbufq_init(&sc->sc_event_rx_q, BWFM_SDIO_RXQ_LEN);
 	TASK_INIT(&sc->sc_event_rx_task, 0, bwfm_sdio_event_rx_worker, sc);
@@ -4113,10 +3601,9 @@ bwfm_sdio_attach(device_t dev)
 	    "%s tx", device_get_nameunit(dev));
 
 	/*
-	 * Periodic SDIO watchdog.  callout fires every BWFM_WD_POLL_MS
-	 * on softclock, enqueues sc_wd_task on the watchdog's own
-	 * taskqueue thread (safe to sleep in sx_xlock + pump_rx).
-	 * Mirrors Linux brcmf_sdio_watchdog_thread.
+	 * SDIO watchdog: the callout queues sc_wd_task on its own
+	 * taskqueue thread, where it may sleep.  As Linux
+	 * brcmf_sdio_watchdog_thread.
 	 */
 	sc->sc_wd_stop = false;
 	callout_init(&sc->sc_wd_callout, 1);	/* MPSAFE */
@@ -4127,8 +3614,8 @@ bwfm_sdio_attach(device_t dev)
 	    "%s wd", device_get_nameunit(dev));
 
 	/*
-	 * dev.bwfm.N.debug: the BWFM_DEBUG_* mask, the same field the USB
-	 * and PCIe transports use.  0x200 follows the SDIO bus.
+	 * dev.bwfm.N.debug: the BWFM_DEBUG_* mask shared with USB and
+	 * PCIe.  0x200 traces the SDIO bus.
 	 */
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)),
@@ -4214,7 +3701,7 @@ out:
 	kproc_exit(0);
 }
 
-/* tear down the driver when the card is removed */
+/* Tear down the driver when the card is removed. */
 static int
 bwfm_sdio_detach(device_t dev)
 {
@@ -4223,23 +3710,14 @@ bwfm_sdio_detach(device_t dev)
 	/* Let a running autostart finish before anything is torn down. */
 	bwfm_kproc_wait(&sc->sc_autostart_proc);
 
-	/* tell the AP we are going while the chip still answers */
+	/* Disassociate while the chip still answers. */
 	bwfm_detach_leave(&sc->bus_sc);
 
 	/*
-	 * Stop the SDIO watchdog callout + task FIRST, before the
-	 * common transport teardown.  bwfm_transport_teardown sleeps
-	 * on sc_in_flight_dcmd, and while it sleeps the still-running
-	 * watchdog task can drive a fresh SDPCM RX pump that enqueues
-	 * a control frame back through the very sc_ctl_mtx path being
-	 * torn down.  Silencing the watchdog first eliminates that
-	 * race so teardown's sleep is guaranteed to reach zero.
-	 *
-	 * Order: set sc_wd_stop (both the callout and the task observe
-	 * it as a bail-early check), then callout_drain (waits for any
-	 * softclock callback in flight), then taskqueue_drain (waits
-	 * for the deferred task if softclock enqueued one before
-	 * observing sc_wd_stop).
+	 * Stop the watchdog before the common teardown: while teardown
+	 * waits on sc_in_flight_dcmd, a watchdog pump can queue a control
+	 * frame through sc_ctl_mtx.  Set sc_wd_stop, then drain the callout
+	 * and the task.
 	 */
 	if (sc->sc_card_intr) {
 		if (sc->sc_f2_dev != NULL)
@@ -4258,11 +3736,8 @@ bwfm_sdio_detach(device_t dev)
 	callout_drain(&sc->sc_wd_callout);
 
 	/*
-	 * Common transport-teardown prologue: flip sc_dying, wake any
-	 * sleepers parked on sc_ctl_pending, wait for in-flight dcmds
-	 * to drain BEFORE we destroy the mutex they sleep on; otherwise
-	 * mtx_destroy races an in-flight dcmd in mtx_sleep, which means
-	 * silent memory corruption or a panic.
+	 * Common teardown: set sc_dying, wake sc_ctl_pending sleepers and
+	 * wait for in-flight dcmds before their mutex is destroyed.
 	 */
 	bwfm_transport_teardown(&sc->bus_sc);
 
@@ -4297,7 +3772,7 @@ bwfm_sdio_detach(device_t dev)
 	sc->sc_chip_ready = false;
 	sx_destroy(&sc->sc_ctl_sx);
 	sx_destroy(&sc->sc_chip_sx);
-	/* F2 may outlive us; don't leave it pointing at a freed softc */
+	/* F2 may outlive this softc; clear its pointer. */
 	if (sc->sc_f2_dev != NULL) {
 		struct bwfm_sdio_f2_softc *f2sc;
 
@@ -4333,39 +3808,20 @@ MODULE_DEPEND(bwfm_sdio, sdio, 1, 1, 1);
 #endif
 MODULE_VERSION(bwfm_sdio, 1);
 /*
- * Depend on the sdio bus driver (sys/dev/mmc/sdio_func.c, version 1),
- * not directly on mmc.  Indirection keeps us decoupled from mmc's
- * private version churn (MMC_VERSION = 5 today).  The sdio bus itself
- * inherits the mmc dep, so we get it transitively.
+ * Depend on the sdio bus driver (sdio_func.c, version 1), which depends
+ * on mmc, instead of on mmc directly.
  */
 MODULE_DEPEND(bwfm_sdio, wlan, 1, 1, 1);
 
-/* ------------------------------------------------------------------
- * F2 sibling driver
- *
- * BCM43xxx exposes the WLAN function on SDIO func 1 (CMD52/CMD53 to F1
- * lands on the backplane window) and the high-throughput SDPCM data
- * path on SDIO func 2 (CMD53 writes go into the chip's TX FIFO, reads
- * drain the RX FIFO).
- *
- * The FreeBSD sdio bus enumerates each function as a separate child
- * device, so to address F2 we need a device_t for it.  Rather than
- * reaching into the sdio bus internals, attach a minimal driver to F2
- * that does nothing but stash F2's device_t into the F1 softc.
- *
- * The two functions share an sdio bus parent.  We use a global softc
- * pointer to bind them (only one card is supported per kmod load).
- * F1 attach sets `bwfm_sdio_global_softc = sc`; F2 attach reads it and
- * stores its own device_t in `sc->sc_f2_dev`.  Detach order isn't
- * deterministic (FreeBSD newbus doesn't guarantee sibling order), so
- * F2 detach also clears `sc->sc_f2_dev` only if it still points to
- * itself.
- *
- * SDPCM transport calls (bwfm_sdpcm.c) reach F2 by passing this
- * device_t to bwfm_sdpcm_f2_xfer.
- * ------------------------------------------------------------------ */
+/*
+ * F2 driver.  The sdio bus makes one child per function; F2 carries the
+ * SDPCM data FIFO.  This driver only stores the F2 device_t in the F1
+ * softc through bwfm_sdio_global_softc (one card per module load).
+ * Detach order is not fixed, so F2 detach clears sc_f2_dev only if it
+ * still points to itself.
+ */
 
-/* check the function-2 child device */
+/* Check the function 2 child device. */
 static int
 bwfm_sdio_f2_probe(device_t dev)
 {
@@ -4387,7 +3843,7 @@ bwfm_sdio_f2_probe(device_t dev)
 	return (BUS_PROBE_DEFAULT);
 }
 
-/* set up the function-2 child device */
+/* Set up the function 2 child device. */
 static int
 bwfm_sdio_f2_attach(device_t dev)
 {
@@ -4398,12 +3854,13 @@ bwfm_sdio_f2_attach(device_t dev)
 	f2sc = device_get_softc(dev);
 	f2sc->f2_dev = dev;
 
-	/* Bind to the F1 instance: only one supported. */
+	/* Bind to the F1 instance; only one is supported. */
 	psc = bwfm_sdio_global_softc;
 	if (psc == NULL) {
-		/* F2 attached before F1: uncommon, but the sdio bus
-		 * doesn't guarantee enumeration order.  F1 attach finds
-		 * us among the bus children. */
+		/*
+		 * F2 attached before F1; F1 attach finds it among the bus
+		 * children.
+		 */
 		device_printf(dev,
 		    "F1 not yet attached; F2 device_t deferred\n");
 		return (0);
@@ -4414,17 +3871,15 @@ bwfm_sdio_f2_attach(device_t dev)
 	    "F2 attached to F1 (%s)\n", device_get_nameunit(psc->sc_dev));
 
 	/*
-	 * Do NOT write CCCR FN_ENABLE here.  F2 must stay disabled until
-	 * firmware is uploaded and CR4 released: fw is the one that
-	 * brings up the F2 backend; touching FN_ENABLE before that just
-	 * makes the chip raise IO errors on the next CMD52.  The
-	 * release_cr4 path flips the bit.
+	 * Leave F2 disabled: the firmware brings up the F2 side, and
+	 * enabling it earlier makes the next CMD52 fail.  release_cr4
+	 * enables it.
 	 */
 	(void)err;
 	return (0);
 }
 
-/* tear down the function-2 child device */
+/* Tear down the function 2 child device. */
 static int
 bwfm_sdio_f2_detach(device_t dev)
 {

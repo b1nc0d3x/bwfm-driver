@@ -59,30 +59,25 @@ struct fmac_ap_evt {
 #define	FMAC_EVT_JOIN		1
 #define	FMAC_EVT_REJOIN		2
 #define	FMAC_EVT_LEAVE		3
-#define	FMAC_EVT_DEAUTH		4	/* net80211 -> fmop_sta_deauth */
+#define	FMAC_EVT_DEAUTH		4	/* net80211 deauth, to fmop_sta_deauth */
 
-/* Bound on queued station events; a stuck task must not eat memory. */
+/* Limit on queued station events. */
 #define	FMAC_AP_MAXEVTS		256
-#define	FMAC_SCAN_TIMEOUT_MS	15000	/* longest firmware scan we wait for */
+#define	FMAC_SCAN_TIMEOUT_MS	15000	/* longest firmware scan to wait for */
 #define	FMAC_SCAN_RETRY_MS	1000	/* end a scan the firmware refused */
 static const struct timeval fmac_scan_fail_iv = { 5, 0 };
 
 /*
- * Management frame protection (802.11w) needs a BIP-CMAC-128 cipher
- * in net80211 for wpa_supplicant and hostapd to install the IGTK, and
- * FreeBSD ships none (ieee80211_crypto_newkey tries to load
- * wlan_bip_cmac and fails, "Failed to configure IGTK").  On a FullMAC
- * chip the firmware signs and checks protected management frames
- * itself, so net80211's side only has to allocate the key and pass it
- * to the driver through iv_key_set; nothing here touches a frame.
- * The framework registers this stub when the driver advertises
- * IEEE80211_CRYPTO_BIP_CMAC_128 and no BIP cipher is registered yet.
+ * Stub BIP-CMAC-128 cipher, so net80211 can hold the IGTK for 802.11w.
+ * FreeBSD has no BIP cipher and the firmware signs and checks protected
+ * management frames itself.  Registered when the driver sets
+ * IEEE80211_CRYPTO_BIP_CMAC_128 and no BIP cipher exists.
  */
 static void *
 fmac_bip_attach(struct ieee80211vap *vap __unused,
     struct ieee80211_key *k __unused)
 {
-	/* No state; a non-NULL token marks the key as allocated. */
+	/* Non-NULL marks the key as allocated. */
 	return (__DECONST(void *, &fmac_bip_attach));
 }
 
@@ -159,10 +154,7 @@ struct fmac_vap {
 	bool	fv_ioctl;		/* if_ioctl replaced */
 };
 
-/*
- * Per-com framework state.  Tracked in a global list rather than a
- * direct ic-slot pointer; see the file banner for why.
- */
+/* BSS saved for fs_left_task. */
 struct fmac_left_bss {
 	struct ieee80211_fmac_bss	fl_bss;
 	uint8_t				fl_ies[];
@@ -194,43 +186,34 @@ struct fmac_state {
 	bool				    fs_dying;
 
 	/*
-	 * Country change.  net80211 calls ic_setregdomain with the com
-	 * lock held, and fmop_set_country sleeps in a firmware command,
-	 * so the shim records the code here and fs_country_task applies
-	 * it.  fs_country is written and read under the com lock.
+	 * Country change.  ic_setregdomain runs with the com lock held and
+	 * fmop_set_country sleeps, so fs_country_task applies it.
+	 * fs_country is under the com lock.
 	 */
 	struct task			    fs_country_task;
 	char				    fs_country[3];
 
-	/*
-	 * A firmware scan started by fmac_scan_start_shim is still
-	 * running: set when fmop_scan_start succeeds, cleared when the
-	 * driver reports ieee80211_fmac_scan_done or the scan is
-	 * cancelled.  fmac_scan_end_shim cancels only a running scan.
-	 */
+	/* A firmware scan from fmac_scan_start_shim is running. */
 	volatile bool			    fs_scan_active;
-	/* the firmware refused net80211's scan; fs_scan_timeout ends it */
+	/* The firmware refused net80211's scan; fs_scan_timeout ends it. */
 	volatile bool			    fs_scan_retry;
 	struct timeval			    fs_scan_fail_log;
-	/* ends a firmware scan whose completion never arrives */
+	/* Ends a firmware scan whose completion never arrives. */
 	struct timeout_task		    fs_scan_timeout;
 
 	/*
-	 * ieee80211_fmac_roamed is moving a station vap to a new BSS:
-	 * ieee80211_sta_join has installed the new node and queued the
-	 * RUN -> AUTH step net80211 uses to rejoin, which fmac_newstate
-	 * turns into a reassociation report instead, then clears this.
+	 * ieee80211_fmac_roamed is moving a station vap to a new BSS;
+	 * fmac_newstate reports the RUN to AUTH step as a reassociation.
 	 */
 	volatile bool			    fs_roaming;
 
-	/* fmac_bip_cipher is ours to unregister at detach. */
+	/* fmac_bip_cipher was registered here and is unregistered at detach. */
 	bool				    fs_bip_registered;
 
 	/*
-	 * Link signal, polled through fmop_get_signal while a station
-	 * vap is in RUN.  net80211 reads it from its node getters, which
-	 * can run with node locks held, so they return the cached values
-	 * instead of asking the firmware.
+	 * Link signal, polled while a station vap is in RUN.  The node
+	 * getters can run with node locks held, so they use these cached
+	 * values.
 	 */
 	struct callout			    fs_sig_callout;
 	struct task			    fs_sig_task;
@@ -242,27 +225,23 @@ struct fmac_state {
 		    int8_t *, int8_t *);
 
 	/*
-	 * Access point.  fmac_newstate runs with the com lock held and
-	 * the driver's AP ops sleep, so it records what it wants in
-	 * fs_ap_want (with the BSS to start in fs_ap_conf) and
-	 * fs_ap_task carries it out.  Station joins and leaves from the
-	 * driver, and deauthentications net80211 sends, queue on
-	 * fs_ap_evts for the same task, which keeps them in order behind
-	 * the start or stop.  fs_ap_mtx is a leaf lock covering these.
+	 * Access point.  fmac_newstate runs with the com lock held and the
+	 * AP ops sleep, so it sets fs_ap_want and fs_ap_task does the work.
+	 * Station events queue on fs_ap_evts for the same task, in order.
+	 * fs_ap_mtx is a leaf lock covering these.
 	 */
 	struct mtx			    fs_ap_mtx;
 	struct task			    fs_ap_task;
 	/*
-	 * Security of the BSS the firmware runs (or will after a queued
-	 * start), to notice hostapd's WPA/RSN element arriving after the
-	 * vap reached RUN.  fs_ap_sec_valid is false while no AP runs.
+	 * Security of the running BSS, to notice hostapd's WPA/RSN element
+	 * arriving after RUN.  Valid only while an AP runs.
 	 */
 	bool				    fs_ap_sec_valid;
 	uint8_t				    fs_ap_sec_wpa;
 	uint32_t			    fs_ap_sec_ucast, fs_ap_sec_mcast;
 	uint32_t			    fs_ap_sec_akms;
 	uint16_t			    fs_ap_sec_rsncaps;
-	/* Station aging from fmop_sta_idle, while our AP runs. */
+	/* Station aging from fmop_sta_idle while the AP runs. */
 	struct callout			    fs_age_callout;
 	struct task			    fs_age_task;
 	int				    fs_ap_want;
@@ -273,33 +252,27 @@ struct fmac_state {
 		    const struct ieee80211_bpf_params *);
 
 	/*
-	 * wpa_supplicant's PMKSA list for fmop_set_pmksa, oldest first.
-	 * Changed only by IEEE80211_IOC_PMKSA, whose callers fs_pmksa_sx
-	 * serializes so the firmware sees each change in order.
+	 * wpa_supplicant's PMKSA list, oldest first.  fs_pmksa_sx keeps
+	 * IEEE80211_IOC_PMKSA changes in order.
 	 */
 	struct sx			    fs_pmksa_sx;
 	struct ieee80211_fmac_pmksa	    fs_pmksa[IEEE80211_FMAC_MAX_PMKSA];
 	int				    fs_npmksa;
 
 	/*
-	 * The BSS a station vap just left.  Entering INIT flushes net80211's
-	 * scan cache, so wpa_supplicant reassociating without a new scan
-	 * would find nothing (IEEE80211_IOC_MLME fails with ENOENT) and wait
-	 * out its timeout; fs_left_task puts the BSS back after the flush.
+	 * BSS a station vap just left.  INIT flushes the scan cache, so
+	 * fs_left_task puts it back for a reassociation without a scan.
 	 */
 	struct task			    fs_left_task;
 	struct fmac_left_bss		   *volatile fs_left;
 
-	/* our last association request's elements, under the com lock */
+	/* Last association request's elements, under the com lock. */
 	uint8_t				    fs_assoc_ie[IEEE80211_FMAC_ASSOC_IE_MAX];
 	size_t				    fs_assoc_ielen;
 
 	/*
-	 * Outstanding-lookup refcount.  fmac_lookup bumps fs_refs before
-	 * returning, so a concurrent ieee80211_fmac_detach can't free the
-	 * struct out from under the caller.  Callers must pair every
-	 * non-NULL lookup with fmac_release(fs).  Detach unlinks it
-	 * (blocking new lookups) then waits for fs_refs to hit 0.
+	 * References from fmac_lookup; pair each with fmac_release.
+	 * Detach unlinks the state and waits for this to reach 0.
 	 */
 	u_int				    fs_refs;
 
@@ -308,11 +281,7 @@ struct fmac_state {
 #endif
 };
 
-/*
- * fmac_mtx guards finding the state and its reference count.  It is
- * initialized via MTX_SYSINIT so that two drivers attaching in
- * parallel can't race a lazy mtx_init and initialize it twice.
- */
+/* Guards the state lists and reference counts. */
 static struct mtx			fmac_mtx;
 MTX_SYSINIT(fmac_mtx, &fmac_mtx, "80211_fmac", MTX_DEF);
 
@@ -341,8 +310,8 @@ static int	fmac_key_delete(struct ieee80211vap *,
 		    const struct ieee80211_key *);
 
 /*
- * A copy of the vap's saved hooks.  Once detach has put the originals
- * back on the vap, a shim already running gets those instead.
+ * Copy the vap's saved hooks.  After detach has restored them, a
+ * running shim gets the originals.
  */
 static void
 fmac_vap_hooks(struct ieee80211vap *vap, struct fmac_vap *out)
@@ -425,10 +394,7 @@ fmac_unlink_locked(struct fmac_state *fs)
 	fs->fs_ic->ic_fmac = NULL;
 }
 #else
-/*
- * Built into a driver module against a kernel without the framework,
- * where ieee80211com has no slot for it: keep a list instead.
- */
+/* Without the framework in the kernel, ieee80211com has no slot: use a list. */
 static LIST_HEAD(fmac_list_head, fmac_state) fmac_list =
     LIST_HEAD_INITIALIZER(fmac_list);
 
@@ -458,9 +424,8 @@ fmac_unlink_locked(struct fmac_state *fs)
 #endif
 
 /*
- * Look up the fmac_state for `ic`.  On success bumps fs_refs so the
- * struct can't be freed while the caller works with it.  The caller
- * MUST pair a non-NULL return with fmac_release(fs).
+ * Find the state for ic and take a reference.  Pair a non-NULL return
+ * with fmac_release.
  */
 static struct fmac_state *
 fmac_lookup(struct ieee80211com *ic)
@@ -475,11 +440,7 @@ fmac_lookup(struct ieee80211com *ic)
 	return (fs);
 }
 
-/*
- * Drop the lookup ref taken by fmac_lookup.  Safe to call with NULL.
- * If a concurrent ieee80211_fmac_detach is waiting for us, the drop
- * to zero wakes it.
- */
+/* Drop a reference from fmac_lookup and wake a waiting detach. */
 static void
 fmac_release(struct fmac_state *fs)
 {
@@ -515,9 +476,7 @@ static int8_t	fmac_node_getrssi(const struct ieee80211_node *);
 static void	fmac_node_getsignal(const struct ieee80211_node *, int8_t *,
 		    int8_t *);
 
-/* ------------------------------------------------------------------
- * Attach / detach
- * ------------------------------------------------------------------ */
+/* Attach and detach. */
 
 static void	fmac_scan_start_shim(struct ieee80211com *);
 static void	fmac_scan_end_shim(struct ieee80211com *);
@@ -539,7 +498,7 @@ static void	fmac_ap_queue(struct fmac_state *, int,
 		    const uint8_t [IEEE80211_ADDR_LEN], uint16_t,
 		    const uint8_t *, size_t);
 
-/* start the FullMAC framework for this device */
+/* Start the FullMAC framework for this device. */
 int
 ieee80211_fmac_attach(struct ieee80211com *ic,
     const struct ieee80211_fullmac_ops *ops)
@@ -579,18 +538,16 @@ ieee80211_fmac_attach(struct ieee80211com *ic,
 	fs->fs_ops  = ops;
 
 	/*
-	 * Save and rewire ic-level scan dispatch.  Drivers therefore
-	 * never need to set ic->ic_scan_start / ic_scan_end themselves;
-	 * fmop_scan_start owns the chip-side dispatch.
+	 * Take over scan dispatch.  On reattach the shims are still
+	 * installed; do not chain to them.
 	 */
-	/* a reattach finds our shims still installed; never chain to them */
 	if (ic->ic_scan_start != fmac_scan_start_shim)
 		fs->fs_save_scan_start = ic->ic_scan_start;
 	if (ic->ic_scan_end != fmac_scan_end_shim)
 		fs->fs_save_scan_end = ic->ic_scan_end;
 	ic->ic_scan_start = fmac_scan_start_shim;
 	ic->ic_scan_end   = fmac_scan_end_shim;
-	/* the firmware walks the channels, so net80211 must not time them */
+	/* The firmware walks the channels, so net80211 must not time them. */
 	fs->fs_save_scan_curchan  = ic->ic_scan_curchan;
 	fs->fs_save_scan_mindwell = ic->ic_scan_mindwell;
 	ic->ic_scan_curchan  = fmac_scan_curchan;
@@ -612,9 +569,8 @@ ieee80211_fmac_attach(struct ieee80211com *ic,
 	}
 
 	/*
-	 * Power save: advertise it only when the driver can do it, so
-	 * `ifconfig powersave` fails cleanly on chips without the op.
-	 * Vaps copy ic_caps when they are created, which is after this.
+	 * Advertise power save only with the op.  Vaps copy ic_caps when
+	 * created, which is later.
 	 */
 	if (ops->fmop_set_powersave != NULL)
 		ic->ic_caps |= IEEE80211_C_PMGT;
@@ -630,10 +586,8 @@ ieee80211_fmac_attach(struct ieee80211com *ic,
 	}
 
 	/*
-	 * Access point.  net80211 checks ic_caps when a hostap vap is
-	 * cloned, so setting the bit after ieee80211_ifattach is enough.
-	 * Deauthentications go out as raw management frames, which a
-	 * FullMAC chip cannot send, so watch ic_raw_xmit for them.
+	 * Access point.  The chip cannot send raw management frames, so
+	 * catch deauthentications in ic_raw_xmit.
 	 */
 	mtx_init(&fs->fs_ap_mtx, "80211_fmac_ap", NULL, MTX_DEF);
 	sx_init(&fs->fs_pmksa_sx, "80211_fmac_pmksa");
@@ -659,18 +613,15 @@ ieee80211_fmac_attach(struct ieee80211com *ic,
 	return (0);
 }
 
-/* stop the framework for this device */
+/* Stop the framework for this device. */
 void
 ieee80211_fmac_detach(struct ieee80211com *ic)
 {
 	struct fmac_state *fs;
 
 	/*
-	 * Locate and remove atomically, then wait for outstanding
-	 * lookups to drop their refs before freeing.  Once fs is
-	 * unlinked no new lookup can find it, so fs_refs only
-	 * decreases.  This keeps detach correct regardless of the
-	 * caller's ordering relative to ieee80211_ifdetach.
+	 * Unlink, then wait for lookups to drop their references.  Once
+	 * unlinked, fs_refs only goes down.
 	 */
 	mtx_lock(&fmac_mtx);
 	fs = fmac_find_locked(ic);
@@ -680,10 +631,8 @@ ieee80211_fmac_detach(struct ieee80211com *ic)
 	}
 	fmac_unlink_locked(fs);
 	/*
-	 * Wait for outstanding lookups to drop their references.  The
-	 * caller frees ic once this returns, so leaking fs and leaving
-	 * the shims in place would only move the crash; keep waiting and
-	 * say so every 30 s.
+	 * The caller frees ic after this returns, so keep waiting and log
+	 * every 30 s.
 	 */
 	{
 		int wi = 0;
@@ -699,16 +648,14 @@ ieee80211_fmac_detach(struct ieee80211com *ic)
 	mtx_unlock(&fmac_mtx);
 
 	/*
-	 * Restore saved ic slots and every vap's hooks.  Safe outside
-	 * fmac_mtx because every reader that could have raced us just
-	 * released its ref, and the vap shims fall back to the saved
-	 * hooks once fs is unlinked.
+	 * Restore the saved hooks.  No references remain, and the shims
+	 * fall back to the saved hooks once fs is unlinked.
 	 */
 	mtx_lock(&fs->fs_ap_mtx);
 	fs->fs_dying = true;
 	mtx_unlock(&fs->fs_ap_mtx);
 	fmac_vap_restore_all(ic);
-	/* net80211 calls these until ifdetach; the shims cope without fs */
+	/* net80211 calls these until ifdetach; the shims cope without fs. */
 	if (fs->fs_save_scan_start != NULL)
 		ic->ic_scan_start = fs->fs_save_scan_start;
 	if (fs->fs_save_scan_end != NULL)
@@ -731,10 +678,7 @@ ieee80211_fmac_detach(struct ieee80211com *ic)
 	}
 	if (fs->fs_save_raw_xmit != NULL)
 		ic->ic_raw_xmit = fs->fs_save_raw_xmit;
-	/*
-	 * The AP task can start the age callout, so drain it first;
-	 * fs_dying keeps both from re-arming the callout.
-	 */
+	/* The AP task can start the age callout, so drain it first. */
 	taskqueue_drain(taskqueue_thread, &fs->fs_ap_task);
 	callout_drain(&fs->fs_age_callout);
 	taskqueue_drain(taskqueue_thread, &fs->fs_age_task);
@@ -752,8 +696,8 @@ ieee80211_fmac_detach(struct ieee80211com *ic)
 	mtx_destroy(&fs->fs_ap_mtx);
 	sx_destroy(&fs->fs_pmksa_sx);
 	/*
-	 * Another FullMAC device that found the stub registered and
-	 * skipped its own loses BIP here, until it attaches again.
+	 * Another FullMAC device that relied on this stub loses BIP until it
+	 * attaches again.
 	 */
 	if (fs->fs_bip_registered)
 		ieee80211_crypto_unregister(&fmac_bip_cipher);
@@ -761,29 +705,7 @@ ieee80211_fmac_detach(struct ieee80211com *ic)
 	free(fs, M_80211_FMAC);
 }
 
-/*
- * ic_vap_create wrapper.  The driver's own vap_create builds the vap
- * (ieee80211_vap_setup through ieee80211_vap_attach); the framework
- * then rewires its entry points onto the shims and sets what every
- * FullMAC vap needs, so drivers never touch these themselves:
- *
- *   - iv_newstate, iv_key_set, iv_key_delete and iv_reset go through
- *     the framework;
- *   - net80211's software beacon-miss timer is off: no beacons reach
- *     net80211, so it would fire about a second after RUN and, with
- *     auto roaming, reassociate and drop the link.  The firmware
- *     watches the BSS and reports link loss instead;
- *   - roaming is the device's (IEEE80211_ROAMING_DEVICE), and so is
- *     scanning (IEEE80211_FEXT_SCAN_OFFLOAD): net80211's scanner sends
- *     no probe requests and no power-save frames of its own;
- *   - a scan asked for through the ioctl always reaches the firmware
- *     (fmac_vap_ioctl), as with Linux;
- *   - net.wlan.N.fullmac_pmk exists when the driver can take a PMK.
- */
-/*
- * ic_vap_delete wrapper: drain the AP and age tasks before the
- * driver deletes the vap.
- */
+/* Drain the AP and age tasks before the driver deletes the vap. */
 static void
 fmac_vap_delete(struct ieee80211vap *vap)
 {
@@ -818,6 +740,10 @@ fmac_vap_delete(struct ieee80211vap *vap)
 	}
 }
 
+/*
+ * ic_vap_create wrapper.  After the driver builds the vap, route its
+ * hooks through the shims and hand roaming and scanning to the device.
+ */
 static struct ieee80211vap *
 fmac_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ],
     int unit, enum ieee80211_opmode opmode, int flags,
@@ -852,6 +778,7 @@ fmac_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ],
 	vap->iv_key_delete = fmac_key_delete;
 	vap->iv_reset      = fmac_reset;
 
+	/* No beacons reach net80211; the firmware reports link loss. */
 	vap->iv_flags_ext &= ~IEEE80211_FEXT_SWBMISS;
 	vap->iv_flags_ext |= IEEE80211_FEXT_SCAN_OFFLOAD;
 	vap->iv_roaming = IEEE80211_ROAMING_DEVICE;
@@ -861,13 +788,8 @@ fmac_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ],
 		if_setioctlfn(vap->iv_ifp, fmac_vap_ioctl);
 
 	/*
-	 * An access point's data never passes through ieee80211_input,
-	 * so net80211 would see every station as idle and age it out of
-	 * the station table after a few minutes, cutting off its
-	 * traffic.  With fmop_sta_idle the framework keeps each station's
-	 * net80211 idle counter in step with the firmware's (fmac_age_task)
-	 * and net80211's aging stays on; without it aging is off and only
-	 * the firmware's own reports remove stations.
+	 * AP data never passes through ieee80211_input, so net80211 would
+	 * age out every station.  Without fmop_sta_idle, turn its aging off.
 	 */
 	if (opmode == IEEE80211_M_HOSTAP && fs->fs_ops->fmop_sta_idle == NULL)
 		vap->iv_flags_ext &= ~IEEE80211_FEXT_INACT;
@@ -885,10 +807,7 @@ fmac_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ],
 	return (vap);
 }
 
-/*
- * net.wlan.N.fullmac_pmk: take a PMK for the chip's own supplicant.
- * It is never readable back, and every copy is zeroed after use.
- */
+/* Write-only PMK for the chip's own supplicant; copies are zeroed. */
 static int
 fmac_pmk_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -937,9 +856,7 @@ out:
 	return (error);
 }
 
-/* ------------------------------------------------------------------
- * net80211 -> driver shims
- * ------------------------------------------------------------------ */
+/* net80211 to driver shims. */
 
 static int
 fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
@@ -955,12 +872,9 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	if (hooks.fv_newstate == NULL)
 		return (EINVAL);
 	/*
-	 * A vap that is down stays in INIT.  SIOCSIFFLAGS starts a vap
-	 * only from INIT and stops only a running one, so a state left
-	 * behind by a late firmware event or join could never be undone.
-	 * The error makes net80211 treat the step as not taken.  With
-	 * several vaps this also refuses net80211's scan on a vap that is
-	 * down while another one runs.
+	 * A vap that is down stays in INIT, or a state left by a late
+	 * firmware event could never be undone by SIOCSIFFLAGS.  The error
+	 * makes net80211 treat the step as not taken.
 	 */
 	IEEE80211_LOCK_ASSERT(ic);
 	if (nstate != IEEE80211_S_INIT &&
@@ -971,13 +885,9 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		return (hooks.fv_newstate(vap, nstate, arg));
 
 	/*
-	 * The firmware has roamed and ieee80211_sta_join has put the new
-	 * AP's node in iv_bss.  Its RUN -> AUTH step would report a lost
-	 * link to wpa_supplicant (ieee80211_sta_leave) and send the
-	 * firmware to join again; the firmware is already associated.
-	 * Stay in RUN instead and report a reassociation, as net80211 does
-	 * when it reassociates itself.  Returning an error makes net80211
-	 * treat the step as not taken, so nothing else runs.
+	 * The firmware roamed and iv_bss is the new AP.  The RUN to AUTH
+	 * step would report link loss and rejoin; stay in RUN and report a
+	 * reassociation instead.  The error makes net80211 skip the step.
 	 */
 	if (fs->fs_roaming && vap->iv_opmode == IEEE80211_M_STA &&
 	    vap->iv_state == IEEE80211_S_RUN && nstate == IEEE80211_S_AUTH &&
@@ -998,9 +908,8 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	}
 
 	/*
-	 * A station leaving its BSS for INIT, which flushes net80211's scan
-	 * cache once this returns.  Keep the BSS and queue fmac_left_task,
-	 * which runs on this taskqueue after the flush and puts it back.
+	 * A station going to INIT, which flushes the scan cache.  Save the
+	 * BSS; fmac_left_task puts it back after the flush.
 	 */
 	if (vap->iv_opmode == IEEE80211_M_STA && nstate == IEEE80211_S_INIT &&
 	    vap->iv_state >= IEEE80211_S_AUTH) {
@@ -1010,10 +919,8 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	}
 
 	/*
-	 * Access point: start the firmware's BSS on entering RUN and stop
-	 * it on leaving.  A restart (an ENETRESET from a changed setting)
-	 * walks through INIT, so it stops and starts with the new values.
-	 * The station logic below does not apply.
+	 * Access point: start the firmware BSS on entering RUN, stop it on
+	 * leaving.  A restart passes through INIT.
 	 */
 	if (vap->iv_opmode == IEEE80211_M_HOSTAP) {
 		int want = FMAC_AP_NONE;
@@ -1029,7 +936,7 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 				want = FMAC_AP_STOP;
 		}
 		if (want != FMAC_AP_NONE) {
-			/* the latest request wins; a pending start is dropped */
+			/* The latest request wins. */
 			mtx_lock(&fs->fs_ap_mtx);
 			if (want == FMAC_AP_START) {
 				fmac_ap_snapshot(vap, &fs->fs_ap_conf);
@@ -1072,7 +979,7 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		    IEEE80211_REASON_AUTH_LEAVE);
 		break;
 	case IEEE80211_S_SCAN:
-		/* a lost link: keep the firmware from rejoining by itself */
+		/* Lost link: keep the firmware from rejoining by itself. */
 		if (vap->iv_state >= IEEE80211_S_AUTH)
 			(void)fs->fs_ops->fmop_disassoc(ic,
 			    IEEE80211_REASON_AUTH_LEAVE);
@@ -1082,7 +989,7 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	}
 	ostate = vap->iv_state;
 	rc = hooks.fv_newstate(vap, nstate, arg);
-	/* net80211 rescans only for ROAMING_AUTO; a device-roaming STA rescans here */
+	/* net80211 rescans only for ROAMING_AUTO, so rescan here. */
 	if (rc == 0 && vap->iv_opmode == IEEE80211_M_STA &&
 	    nstate == IEEE80211_S_SCAN && ostate >= IEEE80211_S_AUTH &&
 	    vap->iv_roaming == IEEE80211_ROAMING_DEVICE)
@@ -1092,19 +999,8 @@ fmac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 }
 
 /*
- * Install a key into the chip.
- *
- * The two sides of this shim use opposite conventions, and mixing them
- * up is what kept WPA2 from ever completing.  The driver ops return an
- * errno: 0 on success.  But
- * iv_key_set and iv_key_delete follow net80211's crypto convention:
- * nonzero means success, 0 means failure (null_key_set returns 1, and
- * ieee80211_ioctl_setkey turns a 0 into EIO).  Passing the errno
- * straight through turned every successful PTK install into EIO, so
- * wpa_supplicant finished the 4-way, failed "Installing PTK to the
- * driver", deauthenticated, and blamed the pre-shared key: once a
- * second, forever.  Translate here; the saved net80211 hooks already
- * speak net80211's convention and pass through as they are.
+ * Install a key.  Driver ops return an errno, but iv_key_set and
+ * iv_key_delete return nonzero on success, so translate.
  */
 static int
 fmac_key_set(struct ieee80211vap *vap, const struct ieee80211_key *key)
@@ -1127,10 +1023,7 @@ fmac_key_set(struct ieee80211vap *vap, const struct ieee80211_key *key)
 	return (rc == 0);
 }
 
-/*
- * Remove a key from the chip; same conventions as fmac_key_set.  Without
- * fmop_del_key, net80211's own hook handles it.
- */
+/* Remove a key.  Without fmop_del_key, net80211's own hook does it. */
 static int
 fmac_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *key)
 {
@@ -1152,12 +1045,9 @@ fmac_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *key)
 }
 
 /*
- * ic_setregdomain shim.  net80211 calls it with the com lock held and
- * every vap down, after the user picks a country or regdomain.  Let
- * the saved hook vet the request, then queue the firmware update:
- * fmop_set_country sleeps, which this context does not allow.  A
- * regdomain without a two-letter country (a bare "regdomain ETSI")
- * leaves the firmware's country alone.
+ * ic_setregdomain shim, called with the com lock held.  The saved hook
+ * checks the request; fs_country_task sends the country to the
+ * firmware.  A regdomain without a country leaves the firmware alone.
  */
 static int
 fmac_setregdomain(struct ieee80211com *ic, struct ieee80211_regdomain *rd,
@@ -1187,7 +1077,7 @@ fmac_setregdomain(struct ieee80211com *ic, struct ieee80211_regdomain *rd,
 	return (rc);
 }
 
-/* hand the country recorded by fmac_setregdomain to the firmware */
+/* Send the country recorded by fmac_setregdomain to the firmware. */
 static void
 fmac_country_task(void *arg, int pending __unused)
 {
@@ -1208,12 +1098,8 @@ fmac_country_task(void *arg, int pending __unused)
 }
 
 /*
- * iv_reset shim.  A setting net80211 cannot apply itself comes back
- * from the ioctl as ERESTART, and when the interface is up net80211
- * calls iv_reset; the default answer, ENETRESET, restarts the vap and
- * drops the link.  Power save is applied to the firmware in place
- * instead.  Anything else goes to the saved hook.  Called from the
- * ioctl path with no net80211 lock held, so the op may sleep.
+ * iv_reset shim.  Apply power save in place instead of restarting the
+ * vap.  Called with no net80211 lock held.
  */
 static int
 fmac_reset(struct ieee80211vap *vap, u_long cmd)
@@ -1240,12 +1126,8 @@ fmac_reset(struct ieee80211vap *vap, u_long cmd)
 }
 
 /*
- * ic_scan_start / ic_scan_end shims.  Drivers don't set these
- * directly; the framework owns them.  fmop_scan_start receives a
- * single SSID at most (net80211's ic_scan_state may have more but
- * almost every FullMAC chip's scan engine takes one).  When the
- * driver returns ENXIO, fall back to the saved net80211 hook
- * (which is typically a no-op for SoftMAC-shaped scan engines).
+ * ic_scan_start shim.  The firmware takes at most one SSID.  On ENXIO
+ * fall back to the saved hook.
  */
 static void
 fmac_scan_start_shim(struct ieee80211com *ic)
@@ -1276,7 +1158,7 @@ fmac_scan_start_shim(struct ieee80211com *ic)
 		if (fs->fs_save_scan_start != NULL)
 			fs->fs_save_scan_start(ic);
 	} else {
-		/* nothing will end net80211's scan; end it so it retries */
+		/* Nothing will end net80211's scan; end it so it retries. */
 		if (ratecheck(&fs->fs_scan_fail_log, &fmac_scan_fail_iv))
 			ic_printf(ic, "firmware refused a scan (%d), "
 			    "retrying\n", rc);
@@ -1288,10 +1170,8 @@ fmac_scan_start_shim(struct ieee80211com *ic)
 }
 
 /*
- * End of net80211's scan.  It ends this way every time, including
- * after the firmware already finished, so stop the firmware only when
- * its scan is still running (net80211 gave up first: a timeout, or a
- * new request).  net80211 calls this without its lock held.
+ * End of net80211's scan.  Cancel the firmware scan only if it is still
+ * running.  Called without the com lock.
  */
 static void
 fmac_scan_end_shim(struct ieee80211com *ic)
@@ -1312,11 +1192,7 @@ fmac_scan_end_shim(struct ieee80211com *ic)
 	fmac_release(fs);
 }
 
-/*
- * Per-channel hooks.  The firmware scans every channel itself, so
- * these do nothing and net80211 waits for ieee80211_fmac_scan_done,
- * as iwm, iwx and rsu do.
- */
+/* The firmware scans every channel itself, as with iwm, iwx and rsu. */
 static void
 fmac_scan_curchan(struct ieee80211_scan_state *ss __unused,
     unsigned long maxdwell __unused)
@@ -1328,7 +1204,7 @@ fmac_scan_mindwell(struct ieee80211_scan_state *ss __unused)
 {
 }
 
-/* the firmware never reported the end of its scan, or refused it */
+/* The firmware never ended its scan, or refused it. */
 static void
 fmac_scan_timeout(void *arg, int pending __unused)
 {
@@ -1345,15 +1221,11 @@ fmac_scan_timeout(void *arg, int pending __unused)
 	ieee80211_fmac_scan_done(ic);
 }
 
-/* ------------------------------------------------------------------
- * Driver -> net80211 up-calls
- * ------------------------------------------------------------------ */
+/* Driver to net80211 up-calls. */
 
 /*
- * Signal polling.  fmac_sig_start runs the first poll at once and the
- * task re-arms itself every two seconds while a station vap is in RUN;
- * fmac_sig_stop forgets the cached values so net80211's own getters
- * answer again.
+ * Signal polling every two seconds while a station vap is in RUN.
+ * fmac_sig_stop drops the cache so net80211's getters answer again.
  */
 #define	FMAC_SIG_POLL_MS	2000
 
@@ -1418,7 +1290,7 @@ fmac_sig_task(void *arg, int pending __unused)
 	    fmac_sig_callout, fs);
 }
 
-/* net80211's signal for a node: half-dB above the noise floor */
+/* Node signal in half dB above the noise floor. */
 static int8_t
 fmac_node_getrssi(const struct ieee80211_node *ni)
 {
@@ -1459,9 +1331,8 @@ fmac_node_getsignal(const struct ieee80211_node *ni, int8_t *rssi,
 }
 
 /*
- * Re-send the vap's power-save setting after a link comes up, so a
- * setting made while the interface was down (when net80211 skips
- * iv_reset) still reaches the firmware.
+ * Send the power-save setting again after link up, in case it was set
+ * while the interface was down and net80211 skipped iv_reset.
  */
 static void
 fmac_apply_powersave(struct ieee80211vap *vap)
@@ -1483,23 +1354,10 @@ fmac_apply_powersave(struct ieee80211vap *vap)
 }
 
 /*
- * Fast-forward the bss vap to RUN when the firmware says "linked".
- * Conservative: only walks from AUTH or ASSOC (i.e., when net80211
- * is in a state where sta_newstate(RUN) won't NULL-deref on
- * ieee80211_sync_curchan).  Returns ENOENT if no vap is in a
- * fast-forwardable state: the driver does its own recovery (a
- * scan-cache lookup, for instance).
- */
-/*
- * Put back a station vap's running flag that net80211 lost to a race.
- * SIOCSIFFLAGS restarts a vap only when it is in INIT, while going down
- * clears IFF_DRV_RUNNING at once but reaches INIT later, on the state
- * task.  So a quick down and up, which wpa_supplicant does at start,
- * can leave the interface UP, never running again, and the firmware
- * then joins it anyway: the vap reaches RUN and every send fails with
- * ENETDOWN.  Mark it running as ieee80211_start_locked would, without
- * that function's restart of the state machine, which would drop the
- * link the firmware just made.
+ * Mark a station vap running again after a quick down and up left it
+ * UP but not running (IFF_DRV_RUNNING clears at once, INIT comes later
+ * on the state task).  Unlike ieee80211_start_locked, do not restart
+ * the state machine, which would drop the firmware's link.
  */
 static void
 fmac_repair_running(struct ieee80211vap *vap)
@@ -1523,7 +1381,7 @@ fmac_repair_running(struct ieee80211vap *vap)
 		    "that was not running; marked it running\n");
 }
 
-/* the state a vap ends in once its queued transitions have run */
+/* The state a vap ends in once its queued transitions have run. */
 static enum ieee80211_state
 fmac_last_state(const struct ieee80211vap *vap)
 {
@@ -1533,7 +1391,7 @@ fmac_last_state(const struct ieee80211vap *vap)
 	    NET80211_IV_NSTATE_NUM]);
 }
 
-/* the locked part of ieee80211_fmac_link_up, for one station vap */
+/* Locked part of ieee80211_fmac_link_up, for one station vap. */
 static int
 fmac_link_up_locked(struct ieee80211vap *vap,
     const uint8_t bssid[IEEE80211_ADDR_LEN])
@@ -1547,10 +1405,7 @@ fmac_link_up_locked(struct ieee80211vap *vap,
 	if (vap->iv_state != IEEE80211_S_AUTH &&
 	    vap->iv_state != IEEE80211_S_ASSOC)
 		return (ENOENT);
-	/*
-	 * The com lock is held here and fmac_repair_running takes it again;
-	 * net80211's com lock is recursive, so the repair runs under it.
-	 */
+	/* The com lock is recursive; fmac_repair_running takes it again. */
 	fmac_repair_running(vap);
 	/* fmac_newstate would refuse RUN on a vap that is down. */
 	if (!ieee80211_vap_ifp_check_is_running(vap))
@@ -1568,6 +1423,10 @@ fmac_link_up_locked(struct ieee80211vap *vap,
 	return (0);
 }
 
+/*
+ * The firmware is linked: move the station vap from AUTH or ASSOC to
+ * RUN.  ENOENT if no vap is in such a state.
+ */
 int
 ieee80211_fmac_link_up(struct ieee80211com *ic,
     const uint8_t bssid[IEEE80211_ADDR_LEN])
@@ -1591,7 +1450,7 @@ ieee80211_fmac_link_up(struct ieee80211com *ic,
 	return (ENOENT);
 }
 
-/* firmware says the link dropped: rescan, as after a beacon miss */
+/* The firmware lost the link: rescan, as after a beacon miss. */
 int
 ieee80211_fmac_link_down(struct ieee80211com *ic, uint16_t reason)
 {
@@ -1606,7 +1465,7 @@ ieee80211_fmac_link_down(struct ieee80211com *ic, uint16_t reason)
 		if (vap->iv_opmode != IEEE80211_M_STA)
 			continue;
 		n++;
-		/* not one going down, or already headed for INIT */
+		/* Skip vaps going down or already headed for INIT. */
 		if (ieee80211_vap_ifp_check_is_running(vap) &&
 		    fmac_last_state(vap) >= IEEE80211_S_AUTH)
 			(void)ieee80211_new_state_locked(vap,
@@ -1647,10 +1506,7 @@ fmac_note_left(struct fmac_state *fs, struct ieee80211vap *vap)
 	free(old, M_80211_FMAC);
 }
 
-/*
- * Runs on the com taskqueue after a link-down's INIT transition: put the
- * BSS the station left back into the scan cache that INIT flushed.
- */
+/* Put the BSS a station left back into the scan cache INIT flushed. */
 static void
 fmac_left_task(void *arg, int pending __unused)
 {
@@ -1666,10 +1522,8 @@ fmac_left_task(void *arg, int pending __unused)
 }
 
 /*
- * Receive up-call: an Ethernet (802.3) frame the firmware handed up,
- * data and EAPOL alike.  The firmware has decrypted and converted it,
- * so it goes straight to the vap's interface, where wpa_supplicant and
- * hostapd take EAPOL off with bpf.  Consumes m.
+ * Pass up an Ethernet frame, data or EAPOL, already decrypted by the
+ * firmware.  Consumes m.
  */
 void
 ieee80211_fmac_rx(struct ieee80211com *ic, struct mbuf *m)
@@ -1688,19 +1542,10 @@ ieee80211_fmac_rx(struct ieee80211com *ic, struct mbuf *m)
 }
 
 /*
- * Walk a firmware-supplied IE blob and populate the IE-pointer fields
- * of an ieee80211_scanparams.  Same shape as ieee80211_parse_beacon's
- * IE switch, but operates on a raw byte range: no mbuf, no node, no
- * IEEE80211_DISCARD logging.  Caller must zero `sp` first.  An element
- * too short (or, for the mesh ID, too long) for the checks that
- * ieee80211_parse_beacon would make is left out, since later code reads
- * these at fixed sizes.
- *
- * Stack budget on aarch64 is ~16 KB.  Going through ieee80211_input ->
- * sta_recv_mgmt -> ieee80211_parse_beacon costs ~3 frames and ~1 KB
- * of locals per call.  We're invoked once per BSS inside a per-event
- * loop, so trimming that fat is required for sustained scans not to
- * overflow the kthread stack.
+ * Fill the element pointers of sp (zeroed by the caller) from a raw
+ * element list, like ieee80211_parse_beacon.  Elements too short for
+ * later fixed-size reads are skipped.  This avoids the stack cost of
+ * the full ieee80211_input path once per BSS.
  */
 static void
 fmac_walk_ies(const uint8_t *ies, size_t ies_len,
@@ -1787,19 +1632,10 @@ fmac_walk_ies(const uint8_t *ies, size_t ies_len,
 }
 
 /*
- * Scan-result up-call: one BSS the firmware found, described by
- * struct ieee80211_fmac_bss.  The framework builds the scan entry from
- * the IE blob and hands it straight to the scan module's scan_add, so
- * the driver never builds an 802.11 frame.
- *
- * It goes past ic_scan_methods->sc_add_scan (ieee80211_swscan_add_scan)
- * on purpose: that drops every result in the ISCAN_DISCARD window, set
- * at scan start and cleared only after the software engine's first
- * per-channel callout, and the firmware's first results arrive within
- * milliseconds, well before then.  Results arriving outside a net80211
- * scan are dropped.  The on-stack frame header carries only what
- * scan_add reads: the BSSID as source and bssid.  scan_add copies the
- * IEs itself, so the driver's buffer is free once this returns.
+ * Add one firmware scan result.  This bypasses sc_add_scan, which drops
+ * results until the software scanner's first channel callout, long
+ * after the firmware's first results.  Results outside a scan are
+ * dropped.  The caller's buffer is free on return.
  */
 void
 ieee80211_fmac_scan_result(struct ieee80211com *ic,
@@ -1809,9 +1645,8 @@ ieee80211_fmac_scan_result(struct ieee80211com *ic,
 }
 
 /*
- * Add one BSS to net80211's scan cache.  Results only count while a scan
- * runs; restoring the BSS a station just left (fmac_left_task) is the
- * one caller that may add outside a scan.
+ * Add one BSS to the scan cache.  anytime allows it outside a scan,
+ * for fmac_left_task.
  */
 static void
 fmac_scan_add(struct ieee80211com *ic, const struct ieee80211_fmac_bss *bb,
@@ -1854,10 +1689,8 @@ fmac_scan_add(struct ieee80211com *ic, const struct ieee80211_fmac_bss *bb,
 	fmac_walk_ies(bb->fb_ies, bb->fb_ielen, &sp);
 
 	/*
-	 * sta_add copies 2 + sp->rates[1] and 2 + sp->ssid[1] bytes into
-	 * fixed buffers with no NULL or length check (its KASSERT is gone
-	 * on non-DEBUG kernels), and skipping sc_add_scan skips the checks
-	 * it would have made.  Drop malformed results here.
+	 * sta_add copies rates and SSID into fixed buffers without checking,
+	 * and sc_add_scan's checks were skipped, so drop bad results here.
 	 */
 	if (sp.rates == NULL || sp.ssid == NULL)
 		return;
@@ -1887,10 +1720,7 @@ fmac_scan_add(struct ieee80211com *ic, const struct ieee80211_fmac_bss *bb,
 	IEEE80211_UNLOCK(ic);
 }
 
-/*
- * The firmware's scan has delivered every result: end net80211's scan.
- * Call from a context that can sleep, without the com lock.
- */
+/* The firmware scan is done.  Call from a context that can sleep. */
 void
 ieee80211_fmac_scan_done(struct ieee80211com *ic)
 {
@@ -1911,9 +1741,8 @@ ieee80211_fmac_scan_done(struct ieee80211com *ic)
 }
 
 /*
- * A scan entry for ieee80211_sta_join, built from a firmware BSS as
- * ieee80211_fmac_scan_result would add it to the scan cache.  se_ies
- * is allocated; the caller frees it with ieee80211_ies_cleanup.
+ * Build a scan entry for ieee80211_sta_join from a firmware BSS.
+ * Free se_ies with ieee80211_ies_cleanup.
  */
 static int
 fmac_bss_to_se(struct ieee80211com *ic, const struct ieee80211_fmac_bss *bb,
@@ -1969,7 +1798,7 @@ fmac_bss_to_se(struct ieee80211com *ic, const struct ieee80211_fmac_bss *bb,
 	return (0);
 }
 
-/* The firmware roamed to another AP: follow it.  See the header. */
+/* The firmware roamed to another AP: follow it. */
 int
 ieee80211_fmac_roamed(struct ieee80211com *ic,
     const struct ieee80211_fmac_bss *bb)
@@ -2006,9 +1835,8 @@ ieee80211_fmac_roamed(struct ieee80211com *ic,
 	}
 
 	/*
-	 * No join on a vap that went down or is leaving RUN: fmac_newstate
-	 * would refuse its AUTH step and the wait below would time out.
-	 * The com lock keeps a down from landing before the join.
+	 * Skip a vap that is down or leaving RUN; fmac_newstate would
+	 * refuse its AUTH step.  The com lock holds off a down.
 	 */
 	IEEE80211_LOCK(ic);
 	if (!ieee80211_vap_ifp_check_is_running(vap) ||
@@ -2041,9 +1869,7 @@ ieee80211_fmac_roamed(struct ieee80211com *ic,
 	return (error);
 }
 
-/* ------------------------------------------------------------------
- * Access point
- * ------------------------------------------------------------------ */
+/* Access point. */
 
 /* An RSN or WPA cipher suite type as a 1 << IEEE80211_CIPHER_* bit. */
 static uint32_t
@@ -2065,11 +1891,9 @@ fmac_suite_cipher(uint8_t type)
 }
 
 /*
- * Read the ciphers, key management and RSN capabilities out of one RSN
- * element (48) or WPA vendor element (dd 00:50:f2:01).  Both share the
- * layout after their headers: version, group suite, pairwise list, AKM
- * list, then (RSN only) capabilities.  A short element keeps whatever
- * it got through; hostapd always sends complete ones.
+ * Read ciphers, AKMs and RSN capabilities from an RSN element or WPA
+ * vendor element (dd 00:50:f2:01); both share the layout after the
+ * header.  A short element keeps what was parsed so far.
  */
 static void
 fmac_parse_wpa_ie(struct ieee80211_fmac_ap *ap, const uint8_t *ie)
@@ -2116,9 +1940,8 @@ fmac_parse_wpa_ie(struct ieee80211_fmac_ap *ap, const uint8_t *ie)
 	ap->fp_rsncaps = le16dec(p);
 	p += 2;
 	/*
-	 * With MFP the element may name the group management cipher
-	 * after the PMKID list; when it does not, the default is
-	 * BIP-CMAC-128 (802.11-2016 9.4.2.25.2).
+	 * With MFP the group management cipher defaults to BIP-CMAC-128
+	 * (802.11-2016 9.4.2.25.2) unless named after the PMKID list.
 	 */
 	if ((ap->fp_rsncaps & IEEE80211_FMAC_RSNCAP_MFPC) == 0)
 		return;
@@ -2135,11 +1958,9 @@ fmac_parse_wpa_ie(struct ieee80211_fmac_ap *ap, const uint8_t *ie)
 }
 
 /*
- * Take down the BSS a hostap vap in RUN describes.  Called from
- * fmac_newstate with the com lock held, so it copies and never sleeps.
- * hostapd gives net80211 its WPA/RSN elements (IEEE80211_IOC_APPIE,
- * held in iv_appie_wpa) and the WPA mode, but no cipher settings, so
- * the elements are the only record of them.
+ * Copy the BSS of a hostap vap in RUN.  Called with the com lock held;
+ * does not sleep.  hostapd passes ciphers only in its WPA/RSN elements
+ * (iv_appie_wpa).
  */
 static void
 fmac_ap_snapshot(struct ieee80211vap *vap, struct ieee80211_fmac_ap *ap)
@@ -2211,15 +2032,11 @@ fmac_ap_sec_save(struct fmac_state *fs, const struct ieee80211_fmac_ap *ap)
 }
 
 /*
- * hostapd brings the interface up before it hands net80211 its WPA/RSN
- * element (bsd_ctrl_iface, then bsd_set_opt_ie, then the group keys),
- * and net80211 does not announce the element, so the BSS can start on
- * the WPA defaults without hostapd's ciphers, key management or MFP.
- * The group keys always follow the element, so check when one is
- * installed: if the security now differs from what the firmware runs,
- * queue a start with the element.  It runs on the same taskqueue ahead
- * of the driver's deferred key install, so the keys land in the new
- * BSS.  Called from iv_key_set; does not sleep.
+ * hostapd sets its WPA/RSN element after bringing the interface up, so
+ * the BSS may have started without it.  The group keys follow the
+ * element, so on a group key compare the security with the running
+ * BSS and queue a restart if it changed; it runs ahead of the driver's
+ * deferred key install.  Called from iv_key_set; does not sleep.
  */
 static void
 fmac_ap_sec_check(struct fmac_state *fs, struct ieee80211vap *vap)
@@ -2261,12 +2078,9 @@ fmac_ap_sec_check(struct fmac_state *fs, struct ieee80211vap *vap)
 }
 
 /*
- * A station the firmware accepted: put it in net80211's station table
- * as hostap_auth_open and hostap_recv_mgmt would have, then join it,
- * which assigns the association ID, opens the data path to it and
- * tells hostapd (RTM_IEEE80211_JOIN).  hostapd reads the station's
- * WPA/RSN element back through IEEE80211_IOC_WPAIE, so keep the
- * request's elements on the node.
+ * Add a station the firmware accepted to the station table and join
+ * it.  Keep the request's elements on the node; hostapd reads its
+ * WPA/RSN element back through IEEE80211_IOC_WPAIE.
  */
 static void
 fmac_ap_join(struct ieee80211vap *vap, const struct fmac_ap_evt *fe)
@@ -2277,7 +2091,7 @@ fmac_ap_join(struct ieee80211vap *vap, const struct fmac_ap_evt *fe)
 
 	ni = ieee80211_find_vap_node(&ic->ic_sta, vap, fe->fe_mac);
 	if (ni == vap->iv_bss) {
-		/* A report for our own address; not a station. */
+		/* A report for the vap's own address. */
 		ieee80211_free_node(ni);
 		return;
 	}
@@ -2286,7 +2100,7 @@ fmac_ap_join(struct ieee80211vap *vap, const struct fmac_ap_evt *fe)
 		if (ni == NULL)
 			return;
 	} else if ((ni->ni_flags & IEEE80211_NODE_AREF) != 0) {
-		/* already holds its association reference */
+		/* Already holds its association reference. */
 		ieee80211_free_node(ni);
 	}
 	ni->ni_flags |= IEEE80211_NODE_AREF;
@@ -2310,10 +2124,8 @@ fmac_ap_join(struct ieee80211vap *vap, const struct fmac_ap_evt *fe)
 		    IEEE80211_F_DOSORT);
 
 	/*
-	 * Without WPA or 802.1X nothing else opens the port, as
-	 * hostap_auth_open does; with them hostapd authorizes the
-	 * station once the handshake is done, so a station coming back
-	 * starts closed again.
+	 * Open networks are authorized here, as in hostap_auth_open.  With
+	 * WPA or 802.1X hostapd authorizes after the handshake.
 	 */
 	if ((vap->iv_flags & IEEE80211_F_WPA) == 0 &&
 	    ni->ni_authmode != IEEE80211_AUTH_8021X)
@@ -2363,9 +2175,8 @@ fmac_ap_vap(struct fmac_state *fs)
 }
 
 /*
- * Carry out the latest start or stop, then the queued station events,
- * in order.  Runs on taskqueue_thread with no locks held, so the
- * driver ops and net80211's node calls may sleep or take the com lock.
+ * Run the latest start or stop, then the queued station events in
+ * order.  No locks held; the ops may sleep.
  */
 static void
 fmac_ap_task(void *arg, int pending __unused)
@@ -2395,10 +2206,9 @@ fmac_ap_task(void *arg, int pending __unused)
 			callout_reset(&fs->fs_age_callout,
 			    IEEE80211_INACT_WAIT * hz, fmac_age_callout, fs);
 		/*
-		 * With no channel set, net80211's AP scan picks the least
-		 * busy one.  hostapd's channel= does not set it on FreeBSD:
-		 * its bsd driver reports no hardware modes, so hostapd never
-		 * applies the channel.  Say so, since that surprises people.
+		 * hostapd's channel= is not applied on FreeBSD (its bsd
+		 * driver reports no hardware modes), so say which channel
+		 * net80211 picked.
 		 */
 		if (rc == 0 && ap.fp_chan_auto)
 			ic_printf(ic, "%s: access point on channel %u, picked "
@@ -2440,15 +2250,9 @@ fmac_ap_task(void *arg, int pending __unused)
 }
 
 /*
- * Station aging.  net80211 counts each node down from ni_inact_reload
- * every IEEE80211_INACT_WAIT seconds and deauthenticates the station
- * when it reaches zero (ieee80211_timeout_stations); anything heard
- * from the station resets it, in ieee80211_input.  Our stations are
- * heard only by the firmware, so this sets the count from the
- * firmware's idle time instead, once per net80211 tick.  The firmware
- * also ages stations itself and reports the ones it drops, so it stays
- * the authority: a station it cannot report on this time is counted as
- * heard, rather than let a failed query age out a live station.
+ * Station aging.  Only the firmware hears the stations, so set
+ * net80211's inactivity count from the firmware's idle time each
+ * IEEE80211_INACT_WAIT.  A failed query counts as heard.
  */
 #define	FMAC_AGE_MAX	64
 
@@ -2543,7 +2347,7 @@ fmac_ap_queue(struct fmac_state *fs, int type,
 	taskqueue_enqueue(taskqueue_thread, &fs->fs_ap_task);
 }
 
-/* a station associated with our access point */
+/* A station associated with the access point. */
 void
 ieee80211_fmac_sta_join(struct ieee80211com *ic,
     const uint8_t mac[IEEE80211_ADDR_LEN],
@@ -2558,7 +2362,7 @@ ieee80211_fmac_sta_join(struct ieee80211com *ic,
 	fmac_release(fs);
 }
 
-/* a station left our access point */
+/* A station left the access point. */
 void
 ieee80211_fmac_sta_leave(struct ieee80211com *ic,
     const uint8_t mac[IEEE80211_ADDR_LEN], uint16_t reason)
@@ -2572,11 +2376,9 @@ ieee80211_fmac_sta_leave(struct ieee80211com *ic,
 }
 
 /*
- * ic_raw_xmit shim.  net80211 sends a hostap vap's deauthentication
- * and disassociation frames itself (hostapd's MLME requests, or the
- * vap going down), and the chip cannot transmit them; turn each into
- * a firmware request and let the driver's hook finish the frame.
- * This may run with node or com locks held, hence the queue.
+ * ic_raw_xmit shim.  The chip cannot send net80211's deauth and
+ * disassoc frames, so queue a firmware request instead.  May run with
+ * node or com locks held.
  */
 static int
 fmac_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
@@ -2592,7 +2394,7 @@ fmac_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 
 	fs = fmac_lookup(ic);
 	if (fs == NULL) {
-		/* on an error net80211 drops the node reference itself */
+		/* On an error net80211 drops the node reference itself. */
 		m_freem(m);
 		return (ENXIO);
 	}
@@ -2616,11 +2418,9 @@ fmac_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 }
 
 /*
- * External SAE.  The firmware joins as usual but, at authentication,
- * asks the host to run SAE; wpa_supplicant does so through the
- * RTM_IEEE80211_EXTAUTH / RTM_IEEE80211_MGMT_RX events and the
- * IEEE80211_IOC_MGMT_TX / IEEE80211_IOC_EXTAUTH_STATUS requests, which
- * the framework adds to a station vap's ioctl handler.
+ * External SAE.  The firmware asks the host to run SAE at the
+ * authentication step; wpa_supplicant uses the routing socket events
+ * and ioctls below.
  */
 static struct ieee80211vap *
 fmac_sta_vap(struct ieee80211com *ic)
@@ -2665,10 +2465,7 @@ ieee80211_fmac_mgmt_rx(struct ieee80211com *ic, const uint8_t *frame,
 	if (vap == NULL || len < sizeof(struct ieee80211_frame) ||
 	    len > IEEE80211_MGMT_TX_MAXLEN)
 		return;
-	/*
-	 * Drop a payload too big for one mbuf; rt_ieee80211msg()
-	 * does not check.
-	 */
+	/* rt_ieee80211msg() does not check that the payload fits an mbuf. */
 	if (sizeof(*ev) + len > MLEN) {
 		IEEE80211_DPRINTF(vap, IEEE80211_MSG_AUTH,
 		    "%s: %zu byte frame too long for a routing message\n",
@@ -2705,7 +2502,7 @@ ieee80211_fmac_assoc_reject(struct ieee80211com *ic,
 	ev.iev_status = status;
 	memset(&jev, 0, sizeof(jev));
 	IEEE80211_ADDR_COPY(jev.iev_addr, bssid);
-	/* Leave AUTH first, as net80211 does on a refused join, so a retry joins again. */
+	/* Leave AUTH, as net80211 does on a refused join, so a retry joins. */
 	IEEE80211_LOCK(ic);
 	if (ieee80211_vap_ifp_check_is_running(vap) &&
 	    (fmac_last_state(vap) == IEEE80211_S_AUTH ||
@@ -2716,7 +2513,7 @@ ieee80211_fmac_assoc_reject(struct ieee80211com *ic,
 	CURVNET_SET(if_getvnet(vap->iv_ifp));
 	rt_ieee80211msg(vap->iv_ifp, RTM_IEEE80211_ASSOC_REJECT, &ev,
 	    sizeof(ev));
-	/* a supplicant without ASSOC_REJECT retries on disassoc */
+	/* A supplicant without ASSOC_REJECT retries on disassoc. */
 	rt_ieee80211msg(vap->iv_ifp, RTM_IEEE80211_DISASSOC, &jev,
 	    sizeof(jev));
 	CURVNET_RESTORE();
@@ -2741,7 +2538,7 @@ ieee80211_fmac_assoc_ies(struct ieee80211com *ic, const uint8_t *ies,
 	fmac_release(fs);
 }
 
-/* IEEE80211_IOC_ASSOC_REQ_IE: ENOENT when the driver gave none */
+/* IEEE80211_IOC_ASSOC_REQ_IE: ENOENT when the driver gave none. */
 static int
 fmac_assoc_ie_ioctl(struct ieee80211vap *vap, struct ieee80211req *ireq)
 {
@@ -2773,9 +2570,9 @@ fmac_assoc_ie_ioctl(struct ieee80211vap *vap, struct ieee80211req *ireq)
 }
 
 /*
- * IEEE80211_IOC_PMKSA: change the PMKSA list and hand all of it to the
- * driver.  A new entry for a BSSID already listed replaces it; when the
- * list is full the oldest entry goes.
+ * IEEE80211_IOC_PMKSA: update the list and pass all of it to the
+ * driver.  An entry replaces one for the same BSSID; when full the
+ * oldest goes.
  */
 static int
 fmac_pmksa_ioctl(struct ieee80211vap *vap, u_long cmd,
@@ -2955,7 +2752,7 @@ fmac_vap_ioctl(if_t ifp, u_long cmd, caddr_t data)
 		return (fmac_pmksa_ioctl(vap, cmd, ireq));
 	if (cmd == SIOCG80211 && ireq->i_type == IEEE80211_IOC_ASSOC_REQ_IE)
 		return (fmac_assoc_ie_ioctl(vap, ireq));
-	/* A scan asked for by ioctl runs on the firmware, not from the cache. */
+	/* Run an ioctl scan on the firmware, not from the cache. */
 	if (cmd == SIOCS80211 && ireq->i_type == IEEE80211_IOC_SCAN_REQ) {
 		struct ieee80211com *ic = vap->iv_ic;
 

@@ -3,17 +3,10 @@
  *
  * Copyright (c) 2026 Kyle Crenshaw <b1nc0d3x@gmail.com>
  *
- * Broadcom PCIe MSGBUF protocol implementation.  Native FreeBSD.
+ * Broadcom PCIe MSGBUF protocol: common and flow rings in host memory,
+ * ring indices in chip RAM, DCMDs sent as IOCTLPTR requests.
  *
- * Reads the shared structure the firmware leaves in chip RAM, sets up
- * the five common rings and the per-peer TX flowrings in coherent DMA
- * memory, and runs dcmds and iovars through IOCTLPTR requests on the
- * control-submit ring.  The interrupt path drains the control, TX and
- * RX completion rings, hands received frames and firmware events to
- * bwfm.c, and wakes waiting dcmds.  Ring indices are kept in chip RAM.
- *
- * The protocol follows Linux brcmfmac msgbuf.c and commonring.c
- * (Broadcom); the code was written for this driver.
+ * The protocol follows Linux brcmfmac msgbuf.c and commonring.c.
  */
 
 #include <sys/param.h>
@@ -46,7 +39,7 @@
 #include "bwfm_debug.h"
 #include "bwfm_pci_msgbuf.h"
 
-/* Set to keep packet buffers below 4 GB, bouncing as before. */
+/* Keep packet buffers below 4 GB. */
 static int bwfm_pci_dma32 = 0;
 TUNABLE_INT("hw.bwfm_pci.dma32", &bwfm_pci_dma32);
 /* Host rx buffers kept posted to the firmware (at most 511). */
@@ -56,7 +49,6 @@ TUNABLE_INT("hw.bwfm_pci.rxbufpost", &bwfm_pci_rxbufpost);
 static int bwfm_pci_rxpost_batch = BWFM_MSGBUF_RXBUFPOST_THRESHOLD;
 TUNABLE_INT("hw.bwfm_pci.rxpost_batch", &bwfm_pci_rxpost_batch);
 
-/* Local shortcuts. */
 #define	DEV(mb)		bwfm_pci_msgbuf_dev((mb)->sc)
 /* Flowring status is read by transmit without flow_mtx. */
 #define	FLOW_STATUS(fr)		((int)atomic_load_int((volatile u_int *)&(fr)->status))
@@ -77,9 +69,7 @@ TUNABLE_INT("hw.bwfm_pci.rxpost_batch", &bwfm_pci_rxpost_batch);
 
 #define	MSGBUF_IOCTL_RESP_TIMEOUT_MS	2000
 
-/*
- * TCM (BAR2) accessors.  BAR2 maps TCM directly, so no window is needed.
- */
+/* TCM accessors.  BAR2 maps TCM directly. */
 static inline uint16_t
 tcm_read16(struct bwfm_pci_msgbuf *mb, uint32_t off)
 {
@@ -105,9 +95,8 @@ tcm_write32(struct bwfm_pci_msgbuf *mb, uint32_t off, uint32_t val)
 }
 
 /*
- * PCIe2 core register accessors.  These point the BAR0 window at the
- * PCIe2 core first.  There is no explicit window lock: if_bwfm_pci
- * serializes its own window users, and msgbuf has a single caller.
+ * PCIe2 core registers through the BAR0 window.  No window lock:
+ * if_bwfm_pci serializes its own window users.
  */
 static inline uint32_t
 pcie2_read32(struct bwfm_pci_msgbuf *mb, uint32_t off)
@@ -123,10 +112,7 @@ pcie2_write32(struct bwfm_pci_msgbuf *mb, uint32_t off, uint32_t val)
 	bus_space_write_4(BAR0T(mb), BAR0H(mb), off, val);
 }
 
-/*
- * Coherent DMA buffer helpers.  Each buffer is a single aligned segment
- * visible to both the CPU and the device.
- */
+/* Coherent DMA buffers, one segment each. */
 static void
 dma_buf_cb(void *arg, bus_dma_segment_t *segs, int nseg, int error)
 {
@@ -146,8 +132,7 @@ bwfm_pci_msgbuf_dma_alloc(struct bwfm_pci_msgbuf *mb,
 	buf->size = size;
 	error = bus_dma_tag_create(bus_get_dma_tag(DEV(mb)),
 	    /* alignment */ 8, /* boundary */ 0,
-	    BUS_SPACE_MAXADDR_32BIT, /* keep host addresses below 4G, so
-					the hi word fw sees is always 0 */
+	    BUS_SPACE_MAXADDR_32BIT,
 	    BUS_SPACE_MAXADDR,
 	    NULL, NULL,
 	    size, 1, size,
@@ -193,10 +178,7 @@ bwfm_pci_msgbuf_dma_free(struct bwfm_pci_msgbuf *mb __unused,
 		buf->paddr = 0;
 	}
 	if (buf->vaddr != NULL) {
-		/*
-		 * ioctbuf and the rings can hold keys.  Callers stop bus
-		 * mastering first, so the firmware cannot write it again.
-		 */
+		/* May hold keys.  Callers stop bus mastering first. */
 		explicit_bzero(buf->vaddr, buf->size);
 		bus_dmamem_free(buf->tag, buf->vaddr, buf->map);
 		buf->vaddr = NULL;
@@ -205,9 +187,7 @@ bwfm_pci_msgbuf_dma_free(struct bwfm_pci_msgbuf *mb __unused,
 	buf->tag = NULL;
 }
 
-/*
- * Common ring mechanics.  Each ring has its own MTX_DEF mutex.
- */
+/* Common ring code. */
 static void
 ring_config(struct bwfm_pci_ring *ring, uint16_t depth, uint16_t item_len,
     struct bwfm_pci_msgbuf *mb, const char *name)
@@ -216,7 +196,7 @@ ring_config(struct bwfm_pci_ring *ring, uint16_t depth, uint16_t item_len,
 		mtx_init(&ring->lock, name, NULL, MTX_DEF);
 		ring->inited = true;
 	}
-	/* A reused flowring can have a sender in ring_reserve_for_write. */
+	/* A reused flow ring may have a sender in ring_reserve_for_write. */
 	mtx_lock(&ring->lock);
 	ring->depth = depth;
 	ring->item_len = item_len;
@@ -228,14 +208,14 @@ ring_config(struct bwfm_pci_ring *ring, uint16_t depth, uint16_t item_len,
 	mtx_unlock(&ring->lock);
 }
 
-/* Publish our w_ptr (producer) to fw via the 16-bit TCM index. */
+/* Write the host write index to TCM. */
 static void
 ring_publish_wptr(struct bwfm_pci_ring *ring)
 {
 	tcm_write16(ring->mb, ring->w_idx_addr, ring->w_ptr);
 }
 
-/* Publish our r_ptr (consumer) to fw via TCM index. */
+/* Write the host read index to TCM. */
 static void
 ring_publish_rptr(struct bwfm_pci_ring *ring)
 {
@@ -252,7 +232,7 @@ ring_bad_index(struct bwfm_pci_ring *ring, const char *which, uint16_t v)
 		    ring->id, which, v, ring->depth);
 }
 
-/* Pull fw's current w_ptr for a D2H ring (fw is producer). */
+/* Read the firmware write index of a D2H ring. */
 static void
 ring_pull_wptr_from_fw(struct bwfm_pci_ring *ring)
 {
@@ -265,7 +245,7 @@ ring_pull_wptr_from_fw(struct bwfm_pci_ring *ring)
 	ring->w_ptr = v;
 }
 
-/* Pull fw's current r_ptr for an H2D ring (fw is consumer). */
+/* Read the firmware read index of an H2D ring. */
 static void
 ring_pull_rptr_from_fw(struct bwfm_pci_ring *ring)
 {
@@ -278,7 +258,7 @@ ring_pull_rptr_from_fw(struct bwfm_pci_ring *ring)
 	ring->r_ptr = v;
 }
 
-/* Ring indices for the rings sysctl; no ring lock, so a stuck lock can't hang it. */
+/* For the rings sysctl.  Unlocked so a stuck lock cannot hang it. */
 static void
 ring_dump_one(struct bwfm_pci_ring *ring, struct sbuf *sb, const char *name)
 {
@@ -315,7 +295,7 @@ bwfm_pci_msgbuf_ring_dump(struct bwfm_pci_msgbuf *mb, struct sbuf *sb)
 	}
 }
 
-/* Ring the doorbell: a write to H2D_MAILBOX_0 kicks fw. */
+/* Ring the H2D doorbell. */
 static void
 ring_bell(struct bwfm_pci_ring *ring)
 {
@@ -387,14 +367,6 @@ ring_read_complete(struct bwfm_pci_ring *ring, uint16_t n_items)
 	ring_publish_rptr(ring);
 }
 
-/*
- * Shared-info reader.
- *
- * After boot, fw writes sharedram_addr at BAR2[rambase + ramsize - 4].
- * It is a raw TCM offset and should fall inside [rambase,
- * rambase + ramsize).  A value outside that range is logged rather
- * than silently rejected, which helps diagnose half-booted fw.
- */
 /* True when [addr, addr + len) lies inside the chip's RAM in TCM. */
 bool
 bwfm_pci_msgbuf_tcm_ok(struct bwfm_pci_msgbuf *mb, uint32_t addr,
@@ -407,6 +379,10 @@ bwfm_pci_msgbuf_tcm_ok(struct bwfm_pci_msgbuf *mb, uint32_t addr,
 	return (addr >= base && (uint64_t)addr + len <= end);
 }
 
+/*
+ * After boot the firmware writes the shared info address at
+ * rambase + ramsize - 4.
+ */
 static int
 msgbuf_read_shared_info(struct bwfm_pci_msgbuf *mb)
 {
@@ -433,10 +409,9 @@ msgbuf_read_shared_info(struct bwfm_pci_msgbuf *mb)
 		    "msgbuf: sharedram_addr 0x%x outside [0x%x, 0x%x)\n",
 		    shared_addr, rambase, rambase + ramsize);
 		/*
-		 * Some fw revisions (v7.35.177.61 on BCM43602) tag the
-		 * sharedram pointer with high bits (e.g. 0xc0).  Try the
-		 * low 24 bits, and accept them only if the version field
-		 * there is in the supported range 5..7.
+		 * Some firmware (7.35.177.61 on BCM43602) sets high bits
+		 * in the pointer.  Try the low 24 bits if the version
+		 * there is supported.
 		 */
 		if (candidate >= rambase && candidate < rambase + ramsize) {
 			uint32_t f = tcm_read32(mb,
@@ -509,7 +484,7 @@ validated:
 		    mb->htod_mb_data_addr, mb->dtoh_mb_data_addr);
 		return (EINVAL);
 	}
-	/* The console is only for debugging; lose it rather than fail. */
+	/* The console is optional; drop a bad one. */
 	if (mb->console_addr != 0 &&
 	    !bwfm_pci_msgbuf_tcm_ok(mb, mb->console_addr, 20))
 		mb->console_addr = 0;
@@ -523,12 +498,7 @@ validated:
 	return (0);
 }
 
-/*
- * Ring buffer and index setup.
- *
- * Allocates the five common rings as coherent buffers and publishes
- * their DMA addresses into fw's ringmem slots.
- */
+/* Common ring sizes, indexed by ring ID. */
 static const uint32_t bwfm_ring_max_item[BWFM_NROF_COMMON_MSGRINGS] = {
 	BWFM_H2D_CONTROL_SUBMIT_MAX_ITEM,
 	BWFM_H2D_RXPOST_SUBMIT_MAX_ITEM,
@@ -586,7 +556,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 	mb->max_submissionrings = max_sub;
 	mb->max_completionrings = max_cmp;
 
-	/* TCM-index mode: read ptrs, use 4-byte stride. */
+	/* Ring indices live in TCM, 4 bytes apart. */
 	d2h_w = tcm_read32(mb, rinfo + BWFM_RINGINFO_D2H_W_IDX_PTR_OFFSET);
 	d2h_r = tcm_read32(mb, rinfo + BWFM_RINGINFO_D2H_R_IDX_PTR_OFFSET);
 	h2d_w = tcm_read32(mb, rinfo + BWFM_RINGINFO_H2D_W_IDX_PTR_OFFSET);
@@ -597,10 +567,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 	    "msgbuf: max_sub=%u max_flow=%u max_cmp=%u ringmem=0x%x\n",
 	    max_sub, max_flow, max_cmp, ring_mem_ptr);
 
-	/*
-	 * Every index slot and ringmem slot we will touch, common rings
-	 * and flowrings both, has to sit in RAM.
-	 */
+	/* All index and ringmem slots, flow rings included, must be in RAM. */
 	if (!bwfm_pci_msgbuf_tcm_ok(mb, h2d_w, (2 + max_flow) * 4) ||
 	    !bwfm_pci_msgbuf_tcm_ok(mb, h2d_r, (2 + max_flow) * 4) ||
 	    !bwfm_pci_msgbuf_tcm_ok(mb, d2h_w, 3 * 4) ||
@@ -633,10 +600,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 			return (error);
 		pa = ring->buf.paddr;
 
-		/*
-		 * Write the ring's DMA address, item count and item size
-		 * into its ringmem slot.
-		 */
+		/* Fill the ring's ringmem slot. */
 		tcm_write32(mb, ring_mem_ptr + BWFM_RING_MEM_BASE_ADDR_OFFSET,
 		    (uint32_t)(pa & 0xffffffff));
 		tcm_write32(mb,
@@ -647,7 +611,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 		tcm_write16(mb, ring_mem_ptr + BWFM_RING_LEN_ITEMS_OFFSET,
 		    itemsize[i]);
 
-		/* One WITNESS class per direction, since d2h nests over h2d. */
+		/* Separate lock names per direction; d2h nests over h2d. */
 		ring_config(ring, bwfm_ring_max_item[i], itemsize[i], mb,
 		    i < 2 ? "bwfm_pci_h2d" : "bwfm_pci_d2h");
 		ring->id = i;
@@ -664,7 +628,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 		}
 		ring_mem_ptr += BWFM_RING_MEM_SZ;
 
-		/* Zero the TCM indices; fw does this at boot, but be safe. */
+		/* The firmware zeroes these at boot too. */
 		tcm_write16(mb, ring->w_idx_addr, 0);
 		tcm_write16(mb, ring->r_idx_addr, 0);
 
@@ -675,11 +639,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 		    ring->w_idx_addr, ring->r_idx_addr);
 	}
 
-	/*
-	 * h2d_w/h2d_r now point at the first H2D index slot after the two
-	 * common H2D rings, i.e. flowring 0.  ring_mem_ptr likewise points
-	 * past the five common ring slots.
-	 */
+	/* Flow ring slots follow the common ring slots. */
 	mb->flow_h2d_w_next = h2d_w;
 	mb->flow_h2d_r_next = h2d_r;
 	mb->flow_ringmem_next = ring_mem_ptr;
@@ -687,12 +647,7 @@ msgbuf_init_rings(struct bwfm_pci_msgbuf *mb)
 	return (0);
 }
 
-/*
- * Scratch and ringupd: small coherent buffers fw uses for D2H scratch
- * space and ring update deltas.  A synchronous DCMD does not strictly
- * need them, but some fw versions assert if scratch is missing, and
- * they are cheap.
- */
+/* Scratch and ring update buffers.  Some firmware asserts without them. */
 #define	BWFM_D2H_SCRATCH_BUF_LEN	8
 #define	BWFM_D2H_RINGUPD_BUF_LEN	1024
 
@@ -734,12 +689,7 @@ msgbuf_init_scratch(struct bwfm_pci_msgbuf *mb)
 	return (0);
 }
 
-/*
- * Post one IOCTLRESP_BUF into the H2D control ring so fw has somewhere
- * to write the DCMD reply.  mb->ioctbuf is the response buffer; only
- * one DCMD is outstanding at a time, so the same 8KB coherent slot is
- * reused.
- */
+/* Post ioctbuf as the buffer for the next DCMD reply. */
 static int
 msgbuf_post_ioctlresp(struct bwfm_pci_msgbuf *mb)
 {
@@ -775,12 +725,7 @@ msgbuf_post_ioctlresp(struct bwfm_pci_msgbuf *mb)
 	return (0);
 }
 
-/*
- * pktid table: tracks outstanding TX mbufs so they can be freed when fw
- * acks them with TX_STATUS.  A linear scan from a hint is O(N) worst
- * case, but N is 1024 and fw bounds the TX rate.  Slot 0 is reserved
- * (request_id 0 means "no id").
- */
+/* TX pktid table.  Slot 0 is unused: request_id 0 means no id. */
 static int
 pktid_alloc(struct bwfm_pci_msgbuf *mb, struct mbuf *m, uint16_t flowid,
     bool is_eapol, uint16_t datalen, uint32_t *idx_out)
@@ -864,11 +809,7 @@ pktid_release(struct bwfm_pci_msgbuf *mb, uint32_t idx,
 	return (m);
 }
 
-/*
- * RXPOST table: like the pktid table, but for host mbufs posted to fw
- * as RX, event or ioctl-response buffers.  Fw echoes the pktid in the
- * RX_CMPLT or WL_EVENT descriptor so the buffer can be found.
- */
+/* RX post table, like the pktid table, for buffers posted to the firmware. */
 static int
 rxpost_alloc(struct bwfm_pci_msgbuf *mb, struct mbuf *m, uint8_t type,
     uint32_t *idx_out)
@@ -937,24 +878,14 @@ rxbuf_load_cb(void *arg, bus_dma_segment_t *segs, int nseg, int error)
 	*pa = (uint64_t)segs[0].ds_addr;
 }
 
-/*
- * Event buffer pktids.  Fw returns the pktid in WL_EVENT.request_id so
- * the source buffer can be found.  Event buffers use their own pktid
- * range, tagged in the high bits with the slot index in the low byte,
- * so it never overlaps the small data rxpost pktids and lookup is O(1).
- */
+/* Event buffer pktids: a fixed tag in the high bits, slot in the low byte. */
 #define	BWFM_EVENTBUF_PKTID_BASE	0xE0000000u
 #define	BWFM_EVENTBUF_PKTID(slot)	(BWFM_EVENTBUF_PKTID_BASE | (slot))
 #define	BWFM_EVENTBUF_IS_EVENT(pktid)	\
 	(((pktid) & 0xFFFFFF00u) == BWFM_EVENTBUF_PKTID_BASE)
 #define	BWFM_EVENTBUF_PKTID_SLOT(pktid)	((pktid) & 0xFFu)
 
-/*
- * Post one preallocated coherent event buffer, mb->eventbufs[slot], to
- * the H2D control ring.  Called at attach and after each WL_EVENT to
- * refill the slot.  No mbuf or rxpost entry is involved, and the DMA
- * tag's lowaddr keeps the buffer below 4GB.
- */
+/* Post event buffer eventbufs[slot] on the control ring. */
 static int
 msgbuf_post_event_slot(struct bwfm_pci_msgbuf *mb, uint32_t slot)
 {
@@ -970,7 +901,6 @@ msgbuf_post_event_slot(struct bwfm_pci_msgbuf *mb, uint32_t slot)
 
 	ring = &mb->rings[BWFM_H2D_MSGRING_CONTROL_SUBMIT];
 
-	/* Zero the buffer so fw sees clean state, then sync. */
 	memset(evb->vaddr, 0, evb->size);
 	bus_dmamap_sync(evb->tag, evb->map,
 	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
@@ -994,9 +924,8 @@ msgbuf_post_event_slot(struct bwfm_pci_msgbuf *mb, uint32_t slot)
 }
 
 /*
- * Post one host mbuf as an RX data buffer (RXBUF_POST on
- * H2D_RXPOST_SUBMIT).  Event buffers go through msgbuf_post_event_slot
- * instead.  The doorbell is rung for every post.  Returns 0 on success.
+ * Post one RX data buffer.  The caller updates the index and rings the
+ * doorbell.
  */
 static int
 msgbuf_post_one_rxbuf(struct bwfm_pci_msgbuf *mb, uint8_t type)
@@ -1011,11 +940,7 @@ msgbuf_post_one_rxbuf(struct bwfm_pci_msgbuf *mb, uint8_t type)
 	int error;
 
 	if (type == BWFM_RXPOST_EVENT) {
-		/*
-		 * Events use the coherent pool via msgbuf_post_event_slot.
-		 * Refuse the mbuf path so an mbuf above 4GB can never be
-		 * handed to fw as a bad pointer.
-		 */
+		/* Event buffers come from msgbuf_post_event_slot(). */
 		return (EINVAL);
 	} else if (type == BWFM_RXPOST_DATA) {
 		bufsize = BWFM_MSGBUF_MAX_PKT_SIZE;
@@ -1025,13 +950,7 @@ msgbuf_post_one_rxbuf(struct bwfm_pci_msgbuf *mb, uint8_t type)
 		return (EINVAL);
 	}
 
-	/*
-	 * m_getjcl's size must be one of the exact cluster sizes:
-	 * MCLBYTES (2K), MJUMPAGESIZE (PAGE_SIZE), MJUM9BYTES (9K) or
-	 * MJUM16BYTES (16K).  Round bufsize up to the smallest cluster
-	 * that fits; otherwise the mbuf is short and bus_dmamap_load
-	 * walks past the allocation.
-	 */
+	/* Round up to a cluster size m_getjcl() accepts. */
 	{
 		int cluster_size;
 		if (bufsize <= MCLBYTES)
@@ -1059,7 +978,7 @@ msgbuf_post_one_rxbuf(struct bwfm_pci_msgbuf *mb, uint8_t type)
 		m_freem(m);
 		return (error);
 	}
-	/* The slot owns its map for life; only the owner loads it. */
+	/* Each slot has its own map. */
 	map = mb->rxposts[pktid].map;
 	pa = 0;
 	error = bus_dmamap_load(mb->rx_mbuf_tag, map, mtod(m, void *), bufsize,
@@ -1079,7 +998,6 @@ msgbuf_post_one_rxbuf(struct bwfm_pci_msgbuf *mb, uint8_t type)
 	if ((pa >> 32) != 0)
 		atomic_add_64(&mb->stat_rx_high, 1);
 
-	/* Sync before handing the buffer to fw. */
 	bus_dmamap_sync(mb->rx_mbuf_tag, map,
 	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
 
@@ -1134,18 +1052,13 @@ ring_full:
 			    type);
 	}
 	mtx_unlock(&ring->lock);
-	/* Roll back the rxpost slot, dmamap and mbuf. */
 	bus_dmamap_unload(mb->rx_mbuf_tag, map);
 	(void)rxpost_release(mb, pktid, NULL, NULL);
 	m_freem(m);
 	return (ENOSPC);
 }
 
-/*
- * Post up to `count` event buffers from the coherent pool.  Posting is
- * idempotent: a refill just re-posts the same slot with fresh content.
- * Returns the number posted.
- */
+/* Post every event buffer not already posted.  True if any failed. */
 static bool
 msgbuf_event_refill(struct bwfm_pci_msgbuf *mb)
 {
@@ -1168,12 +1081,7 @@ msgbuf_event_refill(struct bwfm_pci_msgbuf *mb)
 	return (short_);
 }
 
-/*
- * Deferred WL_EVENT dispatch.  Runs on taskqueue_thread outside any
- * ISR or ring lock, so the net80211 calls it leads to (e.g.
- * ieee80211_add_scan_result) can take IEEE80211_LOCK.  See
- * msgbuf_process_wl_event.
- */
+/* Deliver queued events without ring locks held; see struct bwfm_pci_event. */
 static void
 msgbuf_event_task(void *arg, int pending __unused)
 {
@@ -1219,7 +1127,7 @@ msgbuf_post_rx_bufs(struct bwfm_pci_msgbuf *mb, uint32_t count)
 
 static void	msgbuf_rx_refill(struct bwfm_pci_msgbuf *mb);
 
-/* Note fw running under half its rx buffers; tell the core when they return. */
+/* Track when the firmware holds under half its RX buffers. */
 static void
 msgbuf_rx_short_check(struct bwfm_pci_msgbuf *mb, uint32_t pending)
 {
@@ -1238,14 +1146,10 @@ msgbuf_rx_short_check(struct bwfm_pci_msgbuf *mb, uint32_t pending)
 }
 static void	msgbuf_rxfill_retry(void *arg);
 
-/*
- * Refill the event and RX buffer pools up to their maxima.  Called from
- * the ISR after a slot is consumed.
- */
+/* Refill RX buffers once a batch is missing, as brcmfmac does. */
 static void
 msgbuf_rxpost_refill(struct bwfm_pci_msgbuf *mb)
 {
-	/* Refill in batches, as brcmfmac does, not one buffer per frame. */
 	if (mb->max_rxbufpost - mb->cur_rxbufpost < BWFM_RXPOST_BATCH(mb))
 		return;
 	msgbuf_rx_refill(mb);
@@ -1254,8 +1158,8 @@ msgbuf_rxpost_refill(struct bwfm_pci_msgbuf *mb)
 #define	BWFM_RXFILL_RETRY_TICKS	MAX(1, hz / 10)
 
 /*
- * Refill the RX data pool; caller holds the RX_COMPLETE ring lock.
- * If the pool stays short, arm the retry callout.
+ * Refill event and RX buffers; arm the retry callout if short.
+ * Called with the RX_COMPLETE ring lock held.
  */
 static void
 msgbuf_rx_refill(struct bwfm_pci_msgbuf *mb)
@@ -1291,20 +1195,9 @@ msgbuf_rxfill_retry(void *arg)
 	msgbuf_rx_refill(mb);
 }
 
-/*
- * Flowring create: allocate a coherent buffer, send FLOW_RING_CREATE on
- * the H2D control ring, and wait up to 2s for the completion.
- *
- * The local flowid handed back to the caller is a 0-based index into
- * mb->flowrings[]; fw sees flowid + IDSTART.  Slot allocation is
- * serialized on flow_mtx.
- */
 #define	FLOW_CREATE_TIMEOUT_MS	2000
 
-/*
- * Map priority (0..7) to 802.1D TID.  This is the identity, since
- * priorities 0..7 map 1:1 onto TIDs.
- */
+/* 802.1D priority to TID is the identity. */
 static inline uint8_t
 prio_to_tid(uint8_t prio)
 {
@@ -1325,9 +1218,7 @@ find_free_local_flowid(struct bwfm_pci_msgbuf *mb, uint16_t *out)
 	return (ENOSPC);
 }
 
-/*
- * D3/D0 mailbox helpers; see bwfm_pci_msgbuf.h.
- */
+/* D3/D0 mailbox. */
 static int
 msgbuf_send_mb_data(struct bwfm_pci_softc *sc, uint32_t htod_val)
 {
@@ -1350,10 +1241,7 @@ msgbuf_send_mb_data(struct bwfm_pci_softc *sc, uint32_t htod_val)
 	}
 	tcm_write32(mb, mb->htod_mb_data_addr, htod_val);
 	pci_write_config(dev, BWFM_PCI_REG_SBMBX, 1, 4);
-	/*
-	 * PCIe2 core rev <= 13 needs the doorbell written twice.  Doing
-	 * it on every core is harmless.
-	 */
+	/* PCIe2 core rev <= 13 needs the doorbell written twice. */
 	pci_write_config(dev, BWFM_PCI_REG_SBMBX, 1, 4);
 	return (0);
 }
@@ -1371,7 +1259,7 @@ msgbuf_wait_mb_ack(struct bwfm_pci_softc *sc, uint32_t expect,
 	for (elapsed = 0; elapsed < timeout_ms; elapsed += 10) {
 		val = tcm_read32(mb, mb->dtoh_mb_data_addr);
 		if ((val & expect) == expect) {
-			/* Clear it so the next exchange sees a fresh slot. */
+			/* Clear for the next exchange. */
 			tcm_write32(mb, mb->dtoh_mb_data_addr, 0);
 			return (0);
 		}
@@ -1408,14 +1296,9 @@ bwfm_pci_msgbuf_wait_mb_ack(struct bwfm_pci_softc *sc, uint32_t expect,
 }
 
 /*
- * Wait up to timeout_ms for every outstanding EAPOL TX pktid to get its
- * TX_STATUS.  bwfm_fmop_set_key calls this when installing the PTK.
- * wpa_supplicant writes M4 and then issues SIOCS80211(WPAKEY) back to
- * back; if the WPAKEY DCMD reaches fw before M4 has drained from the
- * TID-7 flowring, fw may encrypt M4 with the new PTK.  The AP cannot
- * check that MIC (it installs its own PTK only after accepting M4) and
- * deauths with reason 6.  The drain normally takes well under a
- * millisecond; the timeout only guards against misbehaving fw.
+ * Wait for outstanding EAPOL frames before the PTK is set.  If the key
+ * reaches the firmware before M4 is sent, M4 goes out encrypted and
+ * the AP deauthenticates with reason 6.
  */
 int
 bwfm_pci_msgbuf_wait_eapol_drain(struct bwfm_pci_softc *sc, int timeout_ms)
@@ -1503,10 +1386,7 @@ bwfm_pci_msgbuf_flowring_create(struct bwfm_pci_softc *sc,
 	fr->ifidx = ifidx;
 	mtx_unlock(&mb->flow_mtx);
 
-	/*
-	 * Allocate the flowring's coherent ring buffer.  Its TCM index
-	 * slots follow the cursors set up in msgbuf_init_rings.
-	 */
+	/* Index slots follow those set up in msgbuf_init_rings(). */
 	if (fr->ring.buf.tag == NULL) {
 		error = bwfm_pci_msgbuf_dma_alloc(mb, &fr->ring.buf,
 		    BWFM_H2D_TXFLOWRING_MAX_ITEM * BWFM_H2D_TXFLOWRING_ITEMSIZE,
@@ -1520,7 +1400,7 @@ bwfm_pci_msgbuf_flowring_create(struct bwfm_pci_softc *sc,
 	fr->ring.w_idx_addr = mb->flow_h2d_w_next + local_id * sizeof(uint32_t);
 	fr->ring.r_idx_addr = mb->flow_h2d_r_next + local_id * sizeof(uint32_t);
 
-	/* Publish per-ring metadata into fw's ringmem slot for this flow. */
+	/* Fill the flow ring's ringmem slot. */
 	ringmem_addr = mb->flow_ringmem_next + local_id * BWFM_RING_MEM_SZ;
 	paddr = (uint64_t)fr->ring.buf.paddr;
 	tcm_write32(mb, ringmem_addr + BWFM_RING_MEM_BASE_ADDR_OFFSET,
@@ -1534,7 +1414,6 @@ bwfm_pci_msgbuf_flowring_create(struct bwfm_pci_softc *sc,
 	tcm_write16(mb, fr->ring.w_idx_addr, 0);
 	tcm_write16(mb, fr->ring.r_idx_addr, 0);
 
-	/* Send FLOW_RING_CREATE onto H2D_CTRL_SUBMIT. */
 	fw_id = local_id + BWFM_H2D_MSGRING_FLOWRING_IDSTART;
 	ctl_ring = &mb->rings[BWFM_H2D_MSGRING_CONTROL_SUBMIT];
 	mtx_lock(&ctl_ring->lock);
@@ -1571,7 +1450,6 @@ bwfm_pci_msgbuf_flowring_create(struct bwfm_pci_softc *sc,
 	    fw_id, prio, fr->tid,
 	    da[0], da[1], da[2], da[3], da[4], da[5]);
 
-	/* Wait for CREATE_CMPLT on the D2H control ring. */
 	mtx_lock(&mb->flow_mtx);
 	while (fr->status == BWFM_FLOW_PENDING) {
 		error = cv_timedwait_sig(&mb->flow_cv, &mb->flow_mtx,
@@ -1610,13 +1488,6 @@ fail:
 	return (error);
 }
 
-/*
- * TX submission: map an mbuf that starts with an Ethernet header, write
- * a TX_POST into the flowring and ring the doorbell.  The mbuf is ours
- * from here on: on success it is freed when fw acks it with TX_STATUS,
- * and on error it is freed here.  ENOSPC (ring or pktid table full) is
- * the exception: *mp is handed back, possibly defragmented, to retry.
- */
 static void
 tx_load_cb(void *arg, bus_dma_segment_t *segs, int nseg, int error)
 {
@@ -1658,7 +1529,7 @@ bwfm_pci_msgbuf_txmbuf(struct bwfm_pci_softc *sc, uint16_t flowid,
 		goto drop;
 	}
 
-	/* TX_POST carries a single segment, so defragment the chain. */
+	/* TX_POST takes one segment. */
 	if (m->m_next != NULL) {
 		struct mbuf *m2 = m_defrag(m, M_NOWAIT);
 		if (m2 == NULL) {
@@ -1686,7 +1557,7 @@ bwfm_pci_msgbuf_txmbuf(struct bwfm_pci_softc *sc, uint16_t flowid,
 		goto drop;
 	}
 
-	/* The slot owns its map for life; only the owner loads it. */
+	/* Each slot has its own map. */
 	map = mb->pktids[pktid].map;
 	data_pa = 0;
 	error = bus_dmamap_load(mb->tx_mbuf_tag, map, mtod(m, void *),
@@ -1726,12 +1597,7 @@ bwfm_pci_msgbuf_txmbuf(struct bwfm_pci_softc *sc, uint16_t flowid,
 	    ((fr->prio & 0x07) << BWFM_MSGBUF_PKT_FLAGS_PRIO_SHIFT);
 	tx->seg_cnt = 1;
 	tx->data_len = htole16(datalen - 14);
-	/*
-	 * The 14-byte Ethernet header travels in tx->txhdr, so data_buf
-	 * must point past it, at the payload.  Pointing it at the start of
-	 * the mbuf would make fw send the header twice and drop the last
-	 * 14 bytes of payload.
-	 */
+	/* The Ethernet header goes in txhdr; data_buf starts after it. */
 	tx->data_buf_addr.low_addr = htole32((uint32_t)((data_pa + 14) & 0xffffffff));
 	tx->data_buf_addr.high_addr = htole32((uint32_t)((data_pa + 14) >> 32));
 	tx->metadata_buf_len = 0;
@@ -1741,10 +1607,9 @@ bwfm_pci_msgbuf_txmbuf(struct bwfm_pci_softc *sc, uint16_t flowid,
 	if ((data_pa >> 32) != 0)
 		atomic_add_64(&mb->stat_tx_high, 1);
 
-	/* Make CPU writes to the packet buffer visible to fw. */
 	bus_dmamap_sync(mb->tx_mbuf_tag, map, BUS_DMASYNC_PREWRITE);
 
-	/* Before the doorbell: fw cannot complete it until then. */
+	/* Mark posted before the doorbell so TX_STATUS can free it. */
 	pktid_mark_posted(mb, pktid);
 	ring_write_complete(ring);
 	mtx_unlock(&ring->lock);
@@ -1759,10 +1624,6 @@ drop:
 	return (error);
 }
 
-/*
- * D2H handling of FLOW_RING_CREATE_CMPLT and TX_STATUS, dispatched from
- * msgbuf_process_ctrl_msg.
- */
 static void
 msgbuf_process_flowring_create_cmplt(struct bwfm_pci_msgbuf *mb, void *item)
 {
@@ -1787,10 +1648,7 @@ msgbuf_process_flowring_create_cmplt(struct bwfm_pci_msgbuf *mb, void *item)
 		return;
 	}
 
-	/*
-	 * Only a slot waiting on a create takes the answer.
-	 * A refused create frees the slot.
-	 */
+	/* Ignore unless a create is pending.  A refusal frees the slot. */
 	mtx_lock(&mb->flow_mtx);
 	if (mb->flowrings[local_id].status == BWFM_FLOW_PENDING) {
 		mb->flowrings[local_id].last_create_status = status;
@@ -1805,10 +1663,6 @@ msgbuf_process_flowring_create_cmplt(struct bwfm_pci_msgbuf *mb, void *item)
 	    fw_id, local_id, status);
 }
 
-/*
- * FLOW_RING_DELETE_CMPLT: fw acknowledges a FLOW_RING_DELETE.  Mark the
- * local slot CLOSED so a later create can reuse it.
- */
 static void
 msgbuf_process_flowring_delete_cmplt(struct bwfm_pci_msgbuf *mb, void *item)
 {
@@ -1842,12 +1696,7 @@ msgbuf_process_flowring_delete_cmplt(struct bwfm_pci_msgbuf *mb, void *item)
 	    fw_id, local_id, status);
 }
 
-/*
- * Synchronously delete a flowring: send FLOW_RING_DELETE on the H2D
- * control ring and wait up to 2s for fw's completion, which marks the
- * slot CLOSED for reuse.  Callers must not hold any lock the msgbuf ISR
- * path needs.
- */
+/* Do not call with any lock the interrupt path needs. */
 int
 bwfm_pci_msgbuf_flowring_delete(struct bwfm_pci_softc *sc, uint16_t local_id)
 {
@@ -1910,10 +1759,8 @@ bwfm_pci_msgbuf_flowring_delete(struct bwfm_pci_softc *sc, uint16_t local_id)
 }
 
 /*
- * Delete every flow ring whose destination is `da`: an access point's
- * rings for a station that has left, one per priority.  The firmware
- * frees the station's state, so a ring left behind would carry the
- * station's next association's frames nowhere.
+ * Delete the flow rings of a station that left.  The firmware drops
+ * its state, so a stale ring would carry nothing on reassociation.
  */
 void
 bwfm_pci_msgbuf_flowring_delete_peer(struct bwfm_pci_softc *sc,
@@ -1975,7 +1822,7 @@ msgbuf_process_txstatus(struct bwfm_pci_msgbuf *mb, void *item)
 		    "msgbuf: TX_STATUS with request_id=0 (unexpected)\n");
 		return;
 	}
-	pktid--;	/* TX_POST convention: request_id = idx + 1 */
+	pktid--;	/* request_id is idx + 1 */
 
 	tx_status = le16toh(ts->tx_status);
 	m = pktid_release(mb, pktid, &map, true);
@@ -2007,10 +1854,6 @@ msgbuf_process_txstatus(struct bwfm_pci_msgbuf *mb, void *item)
 	bwfm_pci_tx_resume(mb->sc);
 }
 
-/*
- * DCMD wrappers.  All are synchronous through bwfm_pci_msgbuf_dcmd,
- * which serializes on dcmd_sx.
- */
 #define	BWFM_IOVAR_BUF_MAX	1024
 
 int
@@ -2108,15 +1951,8 @@ bwfm_pci_msgbuf_dcmd_get_var(struct bwfm_pci_softc *sc, const char *name,
 }
 
 /*
- * DCMD round trip:
- *
- * 1. Post one IOCTLRESP buffer.
- * 2. Copy params into mb->ioctbuf and enqueue an IOCTLPTR_REQ on
- *    H2D_CONTROL_SUBMIT with request_id BWFM_IOCTL_REQ_PKTID, a new
- *    trans_id, and req_buf_addr pointing at mb->ioctbuf.
- * 3. Ring the doorbell and wait on dcmd_cv for up to 2s.
- * 4. On completion, copy the response fw wrote into mb->ioctbuf out to
- *    the caller and return fw's status in *fwerr.
+ * Post a response buffer, send an IOCTLPTR_REQ pointing at ioctbuf and
+ * wait for the completion.  The reply is written back into ioctbuf.
  */
 static int
 msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
@@ -2138,10 +1974,7 @@ msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
 
 	sx_xlock(&mb->dcmd_sx);
 
-	/*
-	 * After a timeout, give the old reply up to 1 s to land
-	 * before staging a new request.
-	 */
+	/* After a timeout, let the late reply land first (up to 1 s). */
 	mtx_lock(&mb->dcmd_mtx);
 	if (mb->dcmd_stale) {
 		(void)cv_timedwait(&mb->dcmd_cv, &mb->dcmd_mtx, hz);
@@ -2149,14 +1982,12 @@ msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
 	}
 	mtx_unlock(&mb->dcmd_mtx);
 
-	/* Give fw a fresh IOCTLRESP buffer for the reply. */
 	error = msgbuf_post_ioctlresp(mb);
 	if (error != 0) {
 		sx_xunlock(&mb->dcmd_sx);
 		return (error);
 	}
 
-	/* Stage request payload. */
 	buf_len = (uint16_t)MIN(params_len, BWFM_MSGBUF_MAX_CTL_PKT_SIZE);
 	if (params != NULL && buf_len > 0)
 		memcpy(mb->ioctbuf.vaddr, params, buf_len);
@@ -2164,11 +1995,8 @@ msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
 		memset(mb->ioctbuf.vaddr, 0, buf_len);
 
 	/*
-	 * Fw writes the response into the same ioctbuf slot as the
-	 * request, so output_buf_len must be the full buffer size, not
-	 * just the expected response length.  If output_buf_len is less
-	 * than input_buf_len, fw returns BCME_BUFTOOSHORT (-14) even when
-	 * the response is small.
+	 * The reply overwrites the request.  The firmware returns
+	 * BCME_BUFTOOSHORT if output_buf_len < input_buf_len.
 	 */
 	out_len = (uint16_t)MAX(buf_len,
 	    resp_lenp != NULL ? *resp_lenp : 0);
@@ -2195,7 +2023,7 @@ msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
 	req->msg.request_id = htole32(BWFM_IOCTL_REQ_PKTID);
 	req->cmd = htole32(cmd);
 	req->trans_id = htole16(mb->dcmd_reqid);
-	/* Fw drops a request whose input is over one frame; brcmfmac caps it too. */
+	/* Firmware drops input longer than one frame; brcmfmac caps it too. */
 	req->input_buf_len = htole16(MIN(buf_len, BWFM_MSGBUF_TX_IOCTL_MAX_MSG_SIZE));
 	req->output_buf_len = htole16(out_len);
 	paddr = (uint64_t)mb->ioctbuf.paddr;
@@ -2212,10 +2040,8 @@ msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
 
 	mb->stat_dcmd_tx++;
 
-	/* Wait for ISR to signal completion. */
 	mtx_lock(&mb->dcmd_mtx);
 	while (!mb->dcmd_completed) {
-		/* Not interruptible; the timeout bounds the wait. */
 		error = cv_timedwait(&mb->dcmd_cv, &mb->dcmd_mtx,
 		    hz * MSGBUF_IOCTL_RESP_TIMEOUT_MS / 1000);
 		if (error == EWOULDBLOCK) {
@@ -2231,12 +2057,6 @@ msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
 				    "msgbuf: dcmd cmd=0x%x timeout "
 				    "(consec=%u)\n", cmd,
 				    mb->stat_dcmd_timeout_consec);
-			/*
-			 * Fw crash recovery.  The threshold check lives in
-			 * if_bwfm_pci.c, where struct bwfm_pci_softc is
-			 * fully defined; this file only sees a forward
-			 * declaration.
-			 */
 			bwfm_pci_maybe_queue_crash_recover(sc);
 			sx_xunlock(&mb->dcmd_sx);
 			return (ETIMEDOUT);
@@ -2251,18 +2071,16 @@ msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
 	mb->dcmd_waiting = false;
 	mtx_unlock(&mb->dcmd_mtx);
 
-	/* Copy response out from ioctbuf. */
 	if (resp != NULL && resp_lenp != NULL) {
 		size_t rlen = MIN(*resp_lenp, mb->dcmd_resp_len);
 		memcpy(resp, mb->ioctbuf.vaddr, rlen);
 		*resp_lenp = rlen;
 	}
-	/* Requests and replies can carry keys; leave none behind. */
+	/* May hold keys. */
 	explicit_bzero(mb->ioctbuf.vaddr, MAX(buf_len, out_len));
 	if (fwerr != NULL)
 		*fwerr = mb->dcmd_resp_status;
 
-	/* Fw responded, so reset the consecutive-timeout count. */
 	mb->stat_dcmd_timeout_consec = 0;
 
 	sx_xunlock(&mb->dcmd_sx);
@@ -2286,10 +2104,8 @@ bwfm_pci_msgbuf_dcmd(struct bwfm_pci_softc *sc, uint32_t cmd, bool is_set,
 }
 
 /*
- * Interrupt filter.  If MAILBOXINT has a bit set, mask the chip's
- * interrupt source (MAILBOXMASK = 0) and schedule the ithread, which
- * reads, acks, drains and re-enables.  This keeps the filter from
- * re-entering while the thread is working.
+ * Mask the chip interrupt and schedule the ithread, which acks, drains
+ * the rings and unmasks.
  */
 int
 bwfm_pci_msgbuf_isr_filter(void *arg)
@@ -2301,20 +2117,11 @@ bwfm_pci_msgbuf_isr_filter(void *arg)
 	if (status == 0 || status == 0xffffffff)
 		return (FILTER_STRAY);
 
-	/* Mask; the thread re-enables after draining. */
 	pcie2_write32(mb, BWFM_PCIE2REG_MAILBOXMASK, 0);
 	mb->stat_isr_hits++;
 	return (FILTER_SCHEDULE_THREAD);
 }
 
-/*
- * WL_EVENT processing.  Fw hands us a msgbuf_rx_event descriptor whose
- * request_id names an event buffer pktid; fw has DMA'd the event
- * payload into that coherent event buffer.  The bcmevent header is
- * decoded for debug logging and the payload is queued for
- * msgbuf_event_task.
- */
-/* Human-readable event-code lookup. */
 static const char *
 bcmevent_name(uint32_t code)
 {
@@ -2463,16 +2270,7 @@ msgbuf_process_wl_event(struct bwfm_pci_msgbuf *mb, void *item)
 		    evver, be16dec(&eh->subtype),
 		    be16dec(&eh->usr_subtype));
 	}
-	/*
-	 * Queue the payload for dispatch on taskqueue_thread.  Direct
-	 * dispatch here would deadlock: the ISR holds ring->lock, and
-	 * bwfm_pci_msgbuf_event_up -> bwfm_handle_event ->
-	 * ieee80211_add_scan_result takes IEEE80211_LOCK.  Meanwhile the
-	 * scan path (fmac_scan_start_shim -> DCMD) holds IEEE80211_LOCK
-	 * while it waits for the IOCTL_CMPLT that this same ISR has to
-	 * deliver.  Deferring runs dispatch after the DCMD thread drops
-	 * IEEE80211_LOCK, at the cost of one malloc and memcpy per event.
-	 */
+	/* Deliver from a task; see struct bwfm_pci_event. */
 	{
 		struct bwfm_pci_event *ep;
 
@@ -2501,10 +2299,7 @@ msgbuf_process_wl_event(struct bwfm_pci_msgbuf *mb, void *item)
 	}
 
 refill:
-	/*
-	 * The firmware has handed this slot back; post it again.  If that
-	 * fails (control ring full), the rxfill callout retries it.
-	 */
+	/* Repost the slot; the rxfill callout retries on failure. */
 	mtx_lock(&mb->eventbuf_mtx);
 	if ((mb->eventbuf_posted & (1u << slot)) != 0) {
 		mb->eventbuf_posted &= ~(1u << slot);
@@ -2524,10 +2319,6 @@ refill:
 	}
 }
 
-/*
- * RX_CMPLT: fw completed a receive into one of our data buffers.  Trim
- * the mbuf, pass it up, and refill the RX pool.
- */
 static void
 msgbuf_process_rx_complete(struct bwfm_pci_msgbuf *mb, void *item)
 {
@@ -2551,7 +2342,7 @@ msgbuf_process_rx_complete(struct bwfm_pci_msgbuf *mb, void *item)
 			device_printf(DEV(mb),
 			    "msgbuf: RX_CMPLT pktid=%u unknown (m=%p type=%u)\n",
 			    pktid, m, type);
-		/* Only a buffer we posted counts against cur_rxbufpost. */
+		/* Only a known buffer counts against cur_rxbufpost. */
 		if (m != NULL) {
 			if (map != NULL)
 				bus_dmamap_unload(mb->rx_mbuf_tag, map);
@@ -2570,12 +2361,7 @@ msgbuf_process_rx_complete(struct bwfm_pci_msgbuf *mb, void *item)
 		uint16_t data_off = le16toh(rc->data_offset);
 		uint16_t flags = le16toh(rc->flags);
 
-		/*
-		 * Strip fw's RX data offset, if any, trim to datalen and
-		 * pass the mbuf to net80211 through the shared bwfm.c
-		 * core.  As a fullmac STA, fw delivers 802.3 frames;
-		 * monitor-mode 802.11 frames are dropped.
-		 */
+		/* Strip the data offset and trim to datalen. */
 		if (data_off > 0 && data_off <= m->m_len)
 			m_adj(m, data_off);
 		if (datalen < m->m_len) {
@@ -2594,10 +2380,7 @@ msgbuf_process_rx_complete(struct bwfm_pci_msgbuf *mb, void *item)
 	msgbuf_rxpost_refill(mb);
 }
 
-/*
- * D2H message dispatch for the ithread.  IOCTL_CMPLT wakes the DCMD
- * waiter; GEN_STATUS, RING_STATUS and IOCTLPTR_REQ_ACK are only logged.
- */
+/* D2H message dispatch. */
 static void
 msgbuf_process_ctrl_msg(struct bwfm_pci_msgbuf *mb, uint32_t ring_idx,
     void *item)
@@ -2611,11 +2394,10 @@ msgbuf_process_ctrl_msg(struct bwfm_pci_msgbuf *mb, uint32_t ring_idx,
 	case BWFM_MSGBUF_TYPE_IOCTL_CMPLT:
 		ioctl = item;
 		mtx_lock(&mb->dcmd_mtx);
-		/* Only the reply to the waiting request completes it. */
 		if (!mb->dcmd_waiting ||
 		    le16toh(ioctl->trans_id) != mb->dcmd_reqid) {
 			mb->stat_dcmd_stale++;
-			/* The late reply is in; ioctbuf is free again. */
+			/* A late reply has landed; ioctbuf is free. */
 			if (mb->dcmd_stale) {
 				mb->dcmd_stale = false;
 				cv_broadcast(&mb->dcmd_cv);
@@ -2658,10 +2440,7 @@ msgbuf_process_ctrl_msg(struct bwfm_pci_msgbuf *mb, uint32_t ring_idx,
 		msgbuf_process_wl_event(mb, item);
 		break;
 	case BWFM_MSGBUF_TYPE_RX_CMPLT:
-		/*
-		 * Receive completions refill the RX pool, which needs the
-		 * RX_COMPLETE ring lock; one on any other ring is bogus.
-		 */
+		/* Refill needs the RX_COMPLETE ring lock. */
 		if (ring_idx != BWFM_D2H_MSGRING_RX_COMPLETE) {
 			static struct timeval last;
 			static int pps;
@@ -2708,7 +2487,7 @@ drain_d2h_ring(struct bwfm_pci_msgbuf *mb, uint32_t ring_idx)
 	mbufq_concat(&upq, &mb->rx_upq);
 	mtx_unlock(&ring->lock);
 
-	/* The stack may transmit from here, so no driver lock is held. */
+	/* Pass up with no ring lock held; the stack may transmit. */
 	while ((m = mbufq_dequeue(&upq)) != NULL)
 		bwfm_pci_msgbuf_rx_up(mb->sc, m, -50);
 }
@@ -2719,31 +2498,22 @@ bwfm_pci_msgbuf_isr_thread(void *arg)
 	struct bwfm_pci_msgbuf *mb = arg;
 	uint32_t status;
 
-	/* Read and ack the chip's interrupt status. */
 	status = pcie2_read32(mb, BWFM_PCIE2REG_MAILBOXINT);
 	if (status != 0 && status != 0xffffffff)
 		pcie2_write32(mb, BWFM_PCIE2REG_MAILBOXINT, status);
 
-	/*
-	 * Drain all three D2H rings.  D2H_CTRL carries IOCTL completions,
-	 * FLOW_RING_CREATE_CMPLT and async events, D2H_TX carries
-	 * TX_STATUS, and D2H_RX carries RX_CMPLT.  Fw indicates which ring
-	 * with the D2H_DB bits, but every ring is polled regardless.
-	 */
+	/* Poll every D2H ring regardless of the D2H_DB bits. */
 	drain_d2h_ring(mb, BWFM_D2H_MSGRING_CONTROL_COMPLETE);
 	drain_d2h_ring(mb, BWFM_D2H_MSGRING_TX_COMPLETE);
 	drain_d2h_ring(mb, BWFM_D2H_MSGRING_RX_COMPLETE);
 
-	/* Re-arm the chip interrupt unless we are tearing down. */
+	/* Unmask unless detaching. */
 	if (MB_ATTACHED(mb))
 		pcie2_write32(mb, BWFM_PCIE2REG_MAILBOXMASK,
 		    BWFM_PCIE_MB_INT_D2H_DB | BWFM_PCIE_MB_INT_FN0);
 }
 
-/*
- * Attach.  Must be called after fw has been released and is running
- * (armcr4_release succeeded).  A second attach is a no-op.
- */
+/* Call once the firmware is running.  A second attach does nothing. */
 int
 bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 {
@@ -2798,20 +2568,12 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 	if (error != 0)
 		goto fail;
 
-	/* IOCTL request buffer: host memory fw reads the request from. */
 	error = bwfm_pci_msgbuf_dma_alloc(mb, &mb->ioctbuf,
 	    BWFM_MSGBUF_MAX_CTL_PKT_SIZE, "ioctbuf");
 	if (error != 0)
 		goto fail;
 
-	/*
-	 * Coherent event buffer pool, kept below 4GB by the DMA tag in
-	 * dma_alloc.  The buffers live as long as the driver: fw writes
-	 * one, we process it and re-post the same slot.
-	 *
-	 * Use BWFM_MSGBUF_MAX_EVENTBUF_POST rather than mb->max_eventbuf,
-	 * which is not set until later in this function.
-	 */
+	/* Event buffers; max_eventbuf is not set yet. */
 	{
 		uint32_t i;
 		for (i = 0; i < BWFM_MSGBUF_MAX_EVENTBUF_POST; i++) {
@@ -2827,14 +2589,12 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 		}
 	}
 
-	/* Deferred WL_EVENT dispatch queue. */
 	mtx_init(&mb->event_q_mtx, "bwfm_pci_evtq", NULL, MTX_DEF);
 	STAILQ_INIT(&mb->event_q);
 	mb->event_q_len = 0;
 	TASK_INIT(&mb->event_task, 0, msgbuf_event_task, mb);
 	mb->event_q_inited = true;
 
-	/* Flowring array + pktid table. */
 	mb->flowrings = mallocarray(mb->max_flowrings,
 	    sizeof(*mb->flowrings), M_DEVBUF, M_WAITOK | M_ZERO);
 	if (mb->flowrings == NULL) {
@@ -2849,10 +2609,7 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 	}
 	mb->pktid_next_hint = 1;
 
-	/*
-	 * TX mbuf DMA tag: single-segment Ethernet frames (txmbuf
-	 * defragments first), 4-byte aligned, 64-bit DMA addresses.
-	 */
+	/* TX frames are one segment; txmbuf defragments first. */
 	error = bus_dma_tag_create(bus_get_dma_tag(DEV(mb)),
 	    /* alignment */ 4, /* boundary */ 0,
 	    bwfm_pci_dma32 ? BUS_SPACE_MAXADDR_32BIT : BUS_SPACE_MAXADDR,
@@ -2865,7 +2622,6 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 		goto fail;
 	}
 
-	/* RX mbuf DMA tag: same constraints, up to the 8K ctl pkt size. */
 	error = bus_dma_tag_create(bus_get_dma_tag(DEV(mb)),
 	    /* alignment */ 4, /* boundary */ 0,
 	    bwfm_pci_dma32 ? BUS_SPACE_MAXADDR_32BIT : BUS_SPACE_MAXADDR,
@@ -2879,7 +2635,6 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 		goto fail;
 	}
 
-	/* RXPOST tracking table. */
 	mb->rxposts = mallocarray(BWFM_MSGBUF_MAX_RXPOST,
 	    sizeof(*mb->rxposts), M_DEVBUF, M_WAITOK | M_ZERO);
 	if (mb->rxposts == NULL) {
@@ -2888,7 +2643,7 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 	}
 	mb->rxpost_next_hint = 1;
 
-	/* One DMA map per slot, made here once rather than per packet. */
+	/* One DMA map per slot. */
 	{
 		uint32_t k;
 
@@ -2908,7 +2663,7 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 		}
 	}
 	mb->max_eventbuf = BWFM_MSGBUF_MAX_EVENTBUF_POST;
-	/* Clamp the max_rxbufpost fw advertised to the tunable. */
+	/* Clamp the firmware's max_rxbufpost to the tunable. */
 	if (bwfm_pci_rxbufpost > BWFM_MSGBUF_MAX_RXPOST - 1)
 		bwfm_pci_rxbufpost = BWFM_MSGBUF_MAX_RXPOST - 1;
 	if (bwfm_pci_rxbufpost < BWFM_MSGBUF_RXBUFPOST_THRESHOLD)
@@ -2920,18 +2675,12 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 	mb->rxpost_batch = MAX(1, MIN(bwfm_pci_rxpost_batch,
 	    (int)mb->max_rxbufpost / 8));
 
-	/*
-	 * Mark attached before binding the interrupt: the ithread only
-	 * re-arms when mb->attached is set, which is how detach stops it.
-	 */
+	/* The ithread unmasks only while attached. */
 	atomic_store_bool(&mb->attached, true);
 
 	/*
-	 * Clear stale MAILBOXINT bits left from an earlier boot.  The
-	 * register is W1C, so write back only the bits that are set, as
-	 * the ISR does.  Writing all-ones risks setting reserved bits on
-	 * chips that are not strictly W1C, and is suspected of wedging
-	 * attach.
+	 * Clear stale MAILBOXINT bits.  Write back only the set bits;
+	 * all-ones may set reserved bits on some chips.
 	 */
 	pcie2_write32(mb, BWFM_PCIE2REG_MAILBOXMASK, 0);
 	{
@@ -2947,16 +2696,10 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 		goto fail;
 	}
 
-	/* Unmask the chip's interrupts. */
 	pcie2_write32(mb, BWFM_PCIE2REG_MAILBOXMASK,
 	    BWFM_PCIE_MB_INT_D2H_DB | BWFM_PCIE_MB_INT_FN0);
 
-	/*
-	 * With the interrupt armed, prime the RX pools.  Event buffers go
-	 * on the control ring (fw uses one per WL_EVENT) and data buffers
-	 * on the rxpost ring (one per received frame).  They must be
-	 * posted before fw can DMA any event or data.
-	 */
+	/* Post event and RX data buffers. */
 	{
 		uint32_t posted;
 		(void)msgbuf_event_refill(mb);
@@ -2965,10 +2708,8 @@ bwfm_pci_msgbuf_attach(struct bwfm_pci_softc *sc)
 		    posted, mb->max_eventbuf);
 		if (posted == 0) {
 			/*
-			 * Fw needs at least one WL_EVENT buffer.  With none,
-			 * the first DCMD hard-wedges the host: fw sends an
-			 * unsolicited event, has nowhere to write it, and
-			 * the next MMIO hangs.  Fail attach instead.
+			 * With no event buffer the firmware hangs on its
+			 * first event and the next MMIO stalls the host.
 			 */
 			device_printf(DEV(mb),
 			    "msgbuf: refusing attach: event-buf pool "
@@ -3028,7 +2769,7 @@ bwfm_pci_msgbuf_detach(struct bwfm_pci_softc *sc)
 
 	mbufq_drain(&mb->rx_upq);
 
-	/* Reclaim posted RX/event mbufs before killing rx_mbuf_tag. */
+	/* Free posted RX buffers before the tag. */
 	if (mb->rxposts != NULL) {
 		uint32_t k;
 		for (k = 1; k < BWFM_MSGBUF_MAX_RXPOST; k++) {
@@ -3040,7 +2781,7 @@ bwfm_pci_msgbuf_detach(struct bwfm_pci_softc *sc)
 					bus_dmamap_unload(mb->rx_mbuf_tag, map);
 				m_freem(m);
 			}
-			/* a NULL map is valid too; destroy each one made */
+			/* Destroy every map created, even NULL ones. */
 			if (k <= mb->rxpost_maps)
 				bus_dmamap_destroy(mb->rx_mbuf_tag,
 				    mb->rxposts[k].map);
@@ -3055,7 +2796,7 @@ bwfm_pci_msgbuf_detach(struct bwfm_pci_softc *sc)
 		mb->rx_mbuf_tag = NULL;
 	}
 
-	/* Reclaim in-flight TX mbufs before destroying tx_mbuf_tag. */
+	/* Free in-flight TX mbufs before the tag. */
 	if (mb->pktids != NULL) {
 		uint32_t k;
 		for (k = 1; k < BWFM_MSGBUF_MAX_PKTID; k++) {
@@ -3066,7 +2807,7 @@ bwfm_pci_msgbuf_detach(struct bwfm_pci_softc *sc)
 					bus_dmamap_unload(mb->tx_mbuf_tag, map);
 				m_freem(m);
 			}
-			/* a NULL map is valid too; destroy each one made */
+			/* Destroy every map created, even NULL ones. */
 			if (k <= mb->pktid_maps)
 				bus_dmamap_destroy(mb->tx_mbuf_tag,
 				    mb->pktids[k].map);
@@ -3082,10 +2823,8 @@ bwfm_pci_msgbuf_detach(struct bwfm_pci_softc *sc)
 	}
 
 	/*
-	 * Free the flowring buffers.  Fw keeps ring state until it sees
-	 * FLOW_RING_DELETE (bwfm_pci_msgbuf_flowring_delete_all); detach
-	 * only frees the host side, and the chip faults if it DMAs to a
-	 * freed ring.
+	 * Host side only.  The firmware keeps a flow ring until
+	 * FLOW_RING_DELETE, so bus mastering must be off by now.
 	 */
 	if (mb->flowrings != NULL) {
 		uint32_t k;
@@ -3115,11 +2854,11 @@ bwfm_pci_msgbuf_detach(struct bwfm_pci_softc *sc)
 	for (i = 0; i < BWFM_MSGBUF_MAX_EVENTBUF_POST; i++)
 		bwfm_pci_msgbuf_dma_free(mb, &mb->eventbufs[i]);
 
-	/* A failed attach gets here with attached false; free what it made. */
+	/* Also reached from a failed attach. */
 	if (mb->event_q_inited) {
 		struct bwfm_pci_event *ep;
 
-		/* Drain the event task first: it may hold event_q_mtx. */
+		/* Drain the task before freeing the queue. */
 		taskqueue_drain(taskqueue_thread, &mb->event_task);
 		while ((ep = STAILQ_FIRST(&mb->event_q)) != NULL) {
 			STAILQ_REMOVE_HEAD(&mb->event_q, link);

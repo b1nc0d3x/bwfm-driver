@@ -6,23 +6,9 @@
  * Copyright (c) 2010-2016 Broadcom Corporation
  * Copyright (c) 2016,2017 Patrick Wildt <patrick@blueri.se>
  *
- * Wire-protocol registers and structs for the bwfm
- * (Broadcom FullMAC) driver.
- *
- * This file covers:
- *   - The BCM43xxx boot-ROM download protocol (DL_* opcodes,
- *     TRX envelope) used to push firmware to a chip that
- *     just enumerated.
- *   - The BCDC (Broadcom Common Driver Code) dcmd / event /
- *     data framing the firmware speaks once running.
- *   - The firmware-side iovar payload structs (scan params,
- *     join params, wsec keys, BSS info, etc.) needed for
- *     IOVAR get/set.
- *
- * Field offsets, opcode numbers and byte order come from
- * OpenBSD's bwfm driver (Patrick Wildt et al.), rewritten
- * in FreeBSD style. Layouts are __packed because the chip
- * parses them by raw byte offset.
+ * Broadcom FullMAC (bwfm) firmware interface: USB boot ROM download,
+ * BCDC framing, events, and dcmd and iovar payloads.  Based on
+ * OpenBSD bwfmreg.h.
  *
  * Portions derived from OpenBSD sys/dev/ic/bwfmreg.h are covered by the
  * following notice:
@@ -46,13 +32,7 @@
 #include <sys/types.h>
 #include <sys/cdefs.h>
 
-/*
- * USB vendor + product IDs that ship a Broadcom boot ROM.
- *
- * Kept here (not in if_bwfm_usb.c) so the SDIO and PCIe
- * attachments can use the chip table without pulling in
- * USB headers.
- */
+/* USB ids of Broadcom boot ROM devices. */
 #define	BWFM_USB_VENDOR_BROADCOM	0x0a5c
 #define	BWFM_USB_PRODUCT_BCM43143	0xbd1e
 #define	BWFM_USB_PRODUCT_BCM43236	0xbd17
@@ -60,11 +40,7 @@
 #define	BWFM_USB_PRODUCT_BCM43569	0xbd27
 #define	BWFM_USB_PRODUCT_BCMFW		0x0bdc	/* post-download enumeration */
 
-/*
- * Vendor bRequest values the boot ROM accepts on EP0.
- * bmRequestType 0x40 for host->device, 0xc0 for device->host.
- * Borrowed from the Broadcom SDIO/USB shared bootloader.
- */
+/* Boot ROM vendor requests on EP0 (bmRequestType 0x40 out, 0xc0 in). */
 #define	BWFM_DL_GETSTATE	0
 #define	BWFM_DL_CHECK_CRC	1
 #define	BWFM_DL_GO		2
@@ -87,12 +63,8 @@
 #define	BWFM_DL_IMAGE_TOOBIG	7
 
 /*
- * struct bootrom_id: what DL_GETVER hands back.
- *
- * Little-endian on the wire. chip + chiprev together pin
- * down the silicon revision so we can pick firmware.
- * After firmware boots, DL_GETVER returns BWFM_POSTBOOT_ID
- * in the chip field to signal "out of boot ROM".
+ * DL_GETVER reply, little-endian.  Once firmware runs, chip reads
+ * BWFM_POSTBOOT_ID.
  */
 #define	BWFM_POSTBOOT_ID	0xa123
 
@@ -105,15 +77,7 @@ struct bwfm_bootrom_id {
 	uint32_t	boardrev;	/* board revision */
 } __packed;
 
-/*
- * TRX firmware envelope.
- *
- * The boot ROM expects a TRX-wrapped image: a 28-byte
- * header (magic, total length, CRC32, flag-version,
- * offsets[3]) followed by the payload. Pushed as-is via
- * chunked bulk OUT. The boot ROM parses header + offsets[]
- * itself.
- */
+/* TRX image header; the boot ROM parses it from the bulk OUT stream. */
 #define	BWFM_TRX_MAGIC		0x30524448	/* "HDR0" */
 #define	BWFM_TRX_UNCOMP_IMAGE	0x20		/* flag bit: uncompressed */
 #define	BWFM_TRX_RDL_CHUNK	1500		/* bulk OUT chunk cap */
@@ -126,26 +90,13 @@ struct bwfm_trx_header {
 	uint32_t	offsets[3];
 } __packed;
 
-/*
- * Reply to DL_START / DL_GETSTATE.
- *
- * `state` is one of BWFM_DL_*. `bytes` is how many of our
- * payload bytes the chip has accepted so far.
- */
+/* DL_START / DL_GETSTATE reply: BWFM_DL_* state and bytes accepted. */
 struct bwfm_rdl_state {
 	uint32_t	state;
 	uint32_t	bytes;
 } __packed;
 
-/*
- * Chip-info dispatch table.
- *
- * Looked up by (chip, chiprev) read from the boot ROM via
- * DL_GETVER. Resolves once at attach into a firmware blob
- * name plus a human-readable description, so callers never
- * have to look at raw silicon IDs. Reused by SDIO / PCIe
- * attaches.
- */
+/* Chip table entry, matched on chip id and revision range. */
 struct bwfm_chip_info {
 	uint32_t	chip;	/* chip silicon id */
 	uint32_t	chiprev_min;	/* lowest matching revision */
@@ -153,27 +104,15 @@ struct bwfm_chip_info {
 	const char	*fwname;	/* firmware blob name */
 	const char	*desc;	/* human-readable name */
 	/*
-	 * D11 chanspec encoding used by this chip's firmware.
-	 * true  = D11N  (pre-2014 blobs: BCM43143/43236/43242).
-	 * false = D11AC (2014+ blobs: BCM43455, BCM43569, ...).
-	 * Selects which bwfm_chan_to_chanspec_* helper is used
-	 * when building SET_SSID / bsscfg:join payloads.
+	 * Firmware uses D11N chanspecs (BCM43143/43236/43242), else D11AC
+	 * (BCM43455, BCM43569).
 	 */
 	bool		d11n;
 };
 
 /*
- * BCDC (Broadcom Common Driver Code): the wire protocol
- * between host and running firmware.
- *
- * Two message kinds:
- *   1. Control (dcmd): get/set firmware variables ("iovars")
- *      and structured commands. Goes over the USB control
- *      endpoint with vendor-class interface requests:
- *        TX = bmRequestType 0x21, bRequest 0
- *        RX = bmRequestType 0xa1, bRequest 1
- *   2. Data: 802.11 frames. Goes over bulk endpoints with a
- *      4-byte BCDC header at the start.
+ * BCDC protocol.  On USB, dcmds use class requests on EP0 (out:
+ * 0x21/0, in: 0xa1/1) and data uses the bulk pipes with a 4-byte header.
  */
 
 /* Selected BCDC dcmd opcodes. */
@@ -210,12 +149,7 @@ struct bwfm_chip_info {
 #define	BWFM_PM_MAX			1	/* max power save */
 #define	BWFM_PM_FAST			2	/* fast power save */
 
-/*
- * Payload for the DISASSOC dcmd.
- *
- * Wire layout: {val=4, bssid[6], pad[2]} = 12 bytes. The
- * tail pad matches the wire alignment the firmware expects.
- */
+/* DISASSOC and deauth payload, 12 bytes. */
 struct bwfm_scb_val_le {
 	uint32_t	val;		/* reason code (LE) */
 	uint8_t		ea[6];		/* BSSID */
@@ -229,13 +163,7 @@ _Static_assert(sizeof(struct bwfm_scb_val_le) == 12,
 #define	BWFM_ROAM_DELTA			20	/* dBm gain to actually roam */
 #define	BWFM_BAND_ALL			3
 
-/*
- * "escan" iovar request payload (v0 format used by older
- * Broadcom firmware such as the 43236 blob).
- *
- * Sent via SET_VAR with the name "escan". The firmware
- * emits ESCAN_RESULT events as it walks the channel list.
- */
+/* "escan" iovar request, v0 format (older firmware such as 43236). */
 #define	BWFM_MAX_SSID_LEN		32
 #define	BWFM_DOT11_BSSTYPE_ANY		2
 #define	BWFM_SCANTYPE_ACTIVE		0
@@ -268,13 +196,7 @@ struct bwfm_escan_params_v0 {
 	struct bwfm_scan_params_v0	scan_params;	/* the scan settings */
 } __packed;
 
-/*
- * 4-byte BCDC data header added to every TX frame and
- * present on every RX frame.
- *
- * Different from the dcmd header used on the control
- * endpoint. Data frames go over bulk; dcmd over EP0.
- */
+/* BCDC data header at the start of every data frame. */
 struct bwfm_bcdc_hdr {
 	uint8_t		flags;	/* protocol version and flags */
 #define	BWFM_BCDC_FLAG_PROTO_VER	2
@@ -288,15 +210,7 @@ struct bwfm_bcdc_hdr {
 	uint8_t		data_offset;	/* extra header words after BCDC */
 } __packed;
 
-/*
- * Broadcom event wrapper.
- *
- * After the BCDC header (plus optional data_offset padding),
- * a fake Ethernet frame with ethertype 0x886c tells the
- * host the rest is a BWFM event message, not real data.
- * Real data has its own ethertype (0x0800 etc.) and goes to
- * net80211 instead.
- */
+/* Firmware events arrive as Ethernet frames with this ethertype. */
 #define	BWFM_ETHERTYPE_BWFM	0x886c
 
 struct bwfm_bwfm_ethhdr {
@@ -348,11 +262,7 @@ struct bwfm_event_msg {
 
 #define	BWFM_EVENT_MASK_LEN		(BWFM_E_LAST / 8)
 
-/*
- * Events numbered 128 and up need the longer mask of "event_msgs_ext",
- * as Linux brcmf_fweh_activate_events sends it: a 4-byte header, then
- * the mask.
- */
+/* Events 128 and up need the longer "event_msgs_ext" mask. */
 #define	BWFM_E_LAST_EXT			192
 #define	BWFM_EVENT_MASK_EXT_LEN		(BWFM_E_LAST_EXT / 8)
 #define	BWFM_EVENTMSGS_VER		1
@@ -367,14 +277,11 @@ struct bwfm_eventmsgs_ext {
 } __packed;
 
 /*
- * External SAE (firmware cap "sae_ext").  BWFM_E_EXT_AUTH_REQ carries a
- * bwfm_auth_req_status naming the access point; the host answers with
- * the "auth_status" iovar in the same layout.  The host's Authentication
- * frames go down through the "mgmt_frame" iovar as a bwfm_mf_params
- * (the frame body only, without the 24-byte header); the access point's
- * come up in BWFM_E_EXT_AUTH_FRAME_RX as a bwfm_rx_mgmt_data, then the
- * whole frame.  These follow Linux brcmfmac's brcmf_auth_req_status_le,
- * brcmf_mf_params_le and brcmf_rx_mgmt_data, which are not packed.
+ * Host SAE (firmware cap "sae_ext").  EXT_AUTH_REQ carries a
+ * bwfm_auth_req_status, answered with the "auth_status" iovar.  Auth
+ * frames go down via "mgmt_frame" (body only, no 802.11 header) and
+ * come up in EXT_AUTH_FRAME_RX after a bwfm_rx_mgmt_data.  Layouts from
+ * Linux brcmfmac fwil_types.h; not packed.
  */
 #define	BWFM_AUTH_SAE			3	/* "auth" for an SAE join */
 #define	BWFM_EXTAUTH_FAIL		3
@@ -455,21 +362,10 @@ _Static_assert(sizeof(struct bwfm_rx_mgmt_data) == 16,
 #define	BWFM_BW_80MHZ_BIT		0x04
 
 /*
- * Broadcom WLC key install (BWFM_C_SET_KEY = opcode 45).
- *
- * struct bwfm_wsec_key matches the old `wl_wsec_key_t`
- * layout. Total is 164 bytes. The padding fields exist to
- * keep the offsets the chip's BCDC dispatcher expects.
- *
- *   index   0           pairwise (PTK) slot
- *           1, 2, 3     group (GTK) slots
- *   len     0           clear the key
- *           16, 32      AES-CCM PTK / GTK material
- *   algo    BWFM_CRYPTO_ALGO_AES_CCM = 4 (WPA2 CCMP)
- *           BWFM_CRYPTO_ALGO_TKIP = 2   (WPA1 / GTK)
- *           BWFM_CRYPTO_ALGO_OFF = 0    (delete)
- *   flags   BWFM_WSEC_PRIMARY_KEY  for the active PTK
- *   ea      peer BSSID for pairwise, broadcast for group
+ * BWFM_C_SET_KEY payload (wl_wsec_key_t, 164 bytes).
+ *   index  0 pairwise, 1-3 group
+ *   len    0 clears the key
+ *   ea     peer for pairwise, broadcast for group
  */
 #define	BWFM_CRYPTO_ALGO_OFF		0
 #define	BWFM_CRYPTO_ALGO_WEP1		1
@@ -514,47 +410,27 @@ struct bwfm_wsec_key {
 #define	BWFM_WPA_AUTH_WPA2_PSK_SHA256	(1u << 15)	/* WPA2-PSK-SHA256 (MFP) */
 #define	BWFM_WPA_AUTH_WPA3_SAE_PSK	0x40000		/* WPA3-SAE PSK */
 /*
- * WPA3-OWE (Opportunistic Wireless Encryption, RFC 8110).
- *
- * Speculative value. The BCM43602 firmware (v7.35.177.61,
- * Nov 2015) predates RFC 8110 and has no OWE, so the value
- * is chosen to sit in the WPA3 family next to SAE_PSK.
- * Chip families that add OWE will publish their own
- * constant. The sysctl probe bwfm.bwfm_owe_probe says
- * whether the loaded fw accepts this value.
+ * OWE (RFC 8110).  Unconfirmed value; bwfm.bwfm_owe_probe tests
+ * whether the firmware takes it.
  */
 #define	BWFM_WPA_AUTH_WPA3_OWE		0x100000	/* WPA3-OWE (speculative) */
 
 #define	BWFM_WSEC_MAX_PSK_LEN		32
 /*
- * Modern brcmfmac firmware (BCM43602/43455 v7.x) expects the full
- * 132-byte wsec_pmk struct (key buffer sized for a SAE password),
- * regardless of how many bytes key_len marks valid.  Sending the
- * old short 37-byte struct is rejected with BCME_BADARG.
+ * BCM43602/43455 v7.x firmware wants the 132-byte wsec_pmk whatever
+ * key_len says; the old 37-byte form gets BCME_BADARG.
  */
 #define	BWFM_WSEC_MAX_SAE_PASSWORD_LEN	128
 #define	BWFM_WSEC_PASSPHRASE		(1u << 0)
 
-/*
- * "mfp" iovar values for Management Frame Protection.
- *
- * CAPABLE: fw adds MFPC to RSN caps and negotiates BIP with
- * APs that advertise MFPC. REQUIRED: refuses to associate
- * without MFP. Linux brcmfmac sets this per connection from
- * the MFPR/MFPC bits of the RSN IE in the connect request,
- * before the join (cfg80211.c, brcmf_set_key_mgmt).
- */
+/* "mfp" iovar values; set before each join (brcmf_set_key_mgmt). */
 #define	BWFM_MFP_NONE			0
 #define	BWFM_MFP_CAPABLE		1
 #define	BWFM_MFP_REQUIRED		2
 
 /*
- * CLM (Country Locale Matrix) blob upload via the "clmload"
- * iovar.
- *
- * Without it, the chip's regulatory data blocks TX. The AP
- * sends PROBERESP but the chip never sends AUTH because the
- * op is not allowed on that channel.
+ * CLM blob upload ("clmload" iovar).  Without a CLM the chip will not
+ * transmit an AUTH frame.
  */
 #define	BWFM_DL_BEGIN			0x0002
 #define	BWFM_DL_END			0x0004
@@ -571,15 +447,7 @@ struct bwfm_dload_data {
 	uint8_t		data[];	/* chunk bytes */
 } __packed;
 
-/*
- * Wire-format key install via the "wsec_key" iovar (164 bytes).
- *
- * Used in place of the BWFM_C_SET_KEY=45 dcmd, which
- * BCM43455 fw 7.45.x rejects with the 37-byte legacy struct.
- *
- * Fires for both PTK (index=0, ea=AP MAC, PRIMARY_KEY flag)
- * and GTK (index=1+, ea=bcast) after the 4-way handshake.
- */
+/* "wsec_key" iovar payload, 164 bytes; used instead of BWFM_C_SET_KEY. */
 #define	BWFM_WLAN_MAX_KEY_LEN	32
 
 struct bwfm_wsec_key_le {
@@ -600,36 +468,22 @@ struct bwfm_wsec_key_le {
 	uint8_t		ea[6];			/* compiler pads to align (8 B) */
 };
 
-/* sizeof(bwfm_wsec_key_le) MUST equal 164 for the wire format. */
 _Static_assert(sizeof(struct bwfm_wsec_key_le) == 164,
     "bwfm_wsec_key_le wire size != 164");
 
 /*
- * wsec_pmk payload.  As declared here the struct is 132 bytes
- * (2 + 2 + 128), the same size as bwfm_wsec_pmk_le below.
- *
- * BCM43455 fw 7.45.x accepts a shorter 37-byte (2 + 2 + 33)
- * shape and returns BCME_BADARG (-2) on opcode 268 for the
- * larger 132-byte SAE-capable form.  With the 37-byte shape
- * and flags=BWFM_WSEC_PASSPHRASE, the chip's on-chip PBKDF2
- * derives the PMK and runs the 4-way handshake.
+ * wsec_pmk payload, 132 bytes.  With BWFM_WSEC_PASSPHRASE the firmware
+ * derives the PMK itself.
  */
 struct bwfm_wsec_pmk {
 	uint16_t	key_len;	/* passphrase length */
 	uint16_t	flags;	/* passphrase flag */
-	uint8_t		key[BWFM_WSEC_MAX_SAE_PASSWORD_LEN];	/* key material (132-byte struct) */
+	uint8_t		key[BWFM_WSEC_MAX_SAE_PASSWORD_LEN];	/* key material */
 } __packed;
 
 /*
- * 132-byte SAE-capable form of the wsec_pmk struct.
- *
- * Needed by BCM43602 fw v7.35.x for MFP-negotiated joins.
- * Even in host-EAPOL mode the fw needs the raw PMK or
- * passphrase to derive MFP key material for management-
- * frame protection.
- *
- * Layout matches Linux brcmfmac's `brcmf_wsec_pmk_le` in
- * fwil_types.h.
+ * Linux brcmf_wsec_pmk_le.  BCM43602 v7.35.x needs the PMK for MFP
+ * joins even with host EAPOL.
  */
 #define	BWFM_WSEC_MAX_SAE_PASSWORD_LEN	128
 struct bwfm_wsec_pmk_le {
@@ -640,13 +494,7 @@ struct bwfm_wsec_pmk_le {
 _Static_assert(sizeof(struct bwfm_wsec_pmk_le) == 132,
     "bwfm_wsec_pmk_le wire size != 132");
 
-/*
- * join_pref iovar entry.
- *
- * Fixed 4 bytes each. Usually 2 entries are sent: RSSI plus
- * an optional band boost. Matches Linux brcmfmac's
- * `struct brcmf_join_pref_params`.
- */
+/* "join_pref" iovar entry (Linux brcmf_join_pref_params). */
 #define	BWFM_JOIN_PREF_RSSI		1
 #define	BWFM_JOIN_PREF_WPA		2
 #define	BWFM_JOIN_PREF_BAND		3
@@ -674,24 +522,14 @@ struct bwfm_join_params {
 } __packed;
 
 /*
- * Send length rules:
- * 0 chanspecs (chip auto-scans for SSID):
- *   sizeof(ssid) + offsetof(assoc, chanspec_list)
- * 1 chanspec (chip parks on that channel):
- *   sizeof(ssid) + offsetof(assoc, chanspec_list) + sizeof(u16)
+ * With no chanspec send BWFM_JOIN_PARAMS_FIXED_SIZE bytes and the chip
+ * scans for the SSID; add 2 bytes for one chanspec.
  */
 #define	BWFM_JOIN_PARAMS_FIXED_SIZE \
 	(sizeof(struct bwfm_ssid) + \
 	 offsetof(struct bwfm_assoc_params, chanspec_list))
 
-/*
- * Extended join (bsscfg:join).
- *
- * Preferred over BWFM_C_SET_SSID on recent firmware. It
- * bundles scan params + chanspec_list in one shot so the
- * chip can park the radio on the target channel before it
- * sends AUTH.
- */
+/* "join" iovar payload, preferred over BWFM_C_SET_SSID on newer firmware. */
 struct bwfm_join_scan_params {
 	uint8_t		scan_type;	/* 0 = use default */
 	uint8_t		pad[3];
@@ -714,10 +552,7 @@ struct bwfm_ext_join_params {
 	struct bwfm_ext_assoc_params	assoc;	/* association parameters */
 } __packed;
 
-/*
- * BSS info payload that follows event_msg inside an
- * ESCAN_RESULT event. The outer wrapper carries the BSS count.
- */
+/* BSS entry in an ESCAN_RESULT event. */
 #define	BWFM_MCSSET_LEN			16
 
 struct bwfm_bss_info {
@@ -770,11 +605,8 @@ struct bwfm_escan_results {
 #define	BWFM_BCDC_DCMD_ID_MASK		0xffffu
 
 /*
- * BCDC dcmd header. 16 bytes on the wire, little-endian.
- *
- * A variable-length payload follows. For an iovar GET, the
- * payload is the NUL-terminated iovar name followed by the
- * area where the response goes.
+ * BCDC dcmd header, little-endian.  For an iovar the payload is the
+ * NUL-terminated name, then the value.
  */
 struct bwfm_bcdc_dcmd {
 	uint32_t	cmd;	/* command opcode */

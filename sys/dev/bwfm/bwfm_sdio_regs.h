@@ -7,70 +7,20 @@
  * Copyright (c) 2010-2016 Broadcom Corporation
  * Copyright (c) 2018 Patrick Wildt <patrick@blueri.se>
  *
- * Broadcom-only SDIO host-side registers for bwfm_sdio.
+ * Broadcom SDIO registers for bwfm_sdio, not part of the SDIO spec.
+ * From Linux brcmfmac sdio.h, sdio.c and chip.c, and OpenBSD
+ * if_bwfm_sdio; those portions are ISC licensed.
  *
- * These are NOT in any SD/SDIO spec. They come from Linux
- * brcmfmac (drivers/net/wireless/broadcom/brcm80211/
- * brcmfmac/sdio.h, with the CHIPCLKCSR bits in sdio.c), the
- * OpenBSD/NetBSD bwfm SDIO driver (if_bwfm_sdio.c/.h), and
- * Broadcom's BCMSDH source that ships with vendor SDKs.
- * Portions derived from Linux brcmfmac (sdio.h, sdio.c, chip.c)
- * and OpenBSD/NetBSD if_bwfm_sdio are ISC licensed.
- *
- * Address-space layout:
- *
- *   * SDIO function 0 (CCCR) is the standard control block.
- *     IO_EN, IO_READY, INT_ENABLE, CIS pointer, etc.
- *
- *   * SDIO function 1 is the "BACKPLANE" function on every
- *     BCM43xxx WLAN chip. The chip is a small SoC with many
- *     cores (chipcommon, SDIO, ARM, WLAN MAC, ...) linked
- *     by an internal AXI-like fabric Broadcom calls the
- *     "SiliconBackplane". That is why the constants below
- *     start with "SB". Every core's registers live at some
- *     32-bit address on the backplane. The host reaches them
- *     by programming a "window" inside func 1 and then doing
- *     CMD52 / CMD53 to func 1.
- *
- *   * SDIO function 2 is the WLAN frame FIFO, used once the
- *     firmware is running (see bwfm_sdpcm.c).
- *
- * How the backplane window works:
- *
- *   The window picks a 32 KB slice of chip address space:
- *     window_base = chip_addr & SBSDIO_SBWINDOW_MASK   (top 17 bits)
- *     sdio_offset = chip_addr & SBSDIO_SB_OFT_ADDR_MASK (low 15 bits)
- *
- *   To reach chip_addr:
- *     1. Program the three SBADDR* bytes so the chip latches
- *        the new window_base:
- *          SBADDRLOW  = (chip_addr >> 8)  & 0xFF  (bits 8..15)
- *          SBADDRMID  = (chip_addr >> 16) & 0xFF  (bits 16..23)
- *          SBADDRHIGH = (chip_addr >> 24) & 0xFF  (bits 24..31)
- *        Bits 0..14 of chip_addr are unused here. They come
- *        from the SDIO offset in step 2. Only bit 15 of
- *        SBADDRLOW adds new info. The other 7 bits exist to
- *        round out a byte register.
- *     2. Do CMD52 or CMD53 to func 1 at sdio_offset. OR in
- *        SBSDIO_SB_ACCESS_2_4B_FLAG for 2- or 4-byte access.
- *
- *   Linux caches the current window_base and skips the
- *   SBADDR writes when the new chip_addr is in the same
- *   32 KB region. We do the same so firmware upload does
- *   not spend 3 CMD52s per chunk.
+ * Function 1 reaches the chip's backplane through a 32 KB window:
+ *   SBADDRLOW/MID/HIGH = chip_addr bits 8..15, 16..23, 24..31
+ *   func 1 offset      = chip_addr & SBSDIO_SB_OFT_ADDR_MASK
+ * Function 2 carries WLAN frames once the firmware runs.
  */
 
 #ifndef _BWFM_SDIO_REGS_H_
 #define _BWFM_SDIO_REGS_H_
 
-/*
- * SDIO func 1 register addresses for the host-side SDIO
- * block on every BCM43xxx WLAN chip.
- *
- * These are NOT internal chip registers. They live in func
- * 1's CCCR-style area, before the backplane window kicks in.
- * Broadcom calls the 0x10000..0x1001F range SBSDIO_FUNC1_MISC_REG.
- */
+/* Function 1 registers outside the backplane window (0x10000-0x1001F). */
 #define	SBSDIO_SPROM_CS			0x10000
 #define	SBSDIO_SPROM_INFO		0x10001
 #define	SBSDIO_SPROM_DATA_LOW		0x10002
@@ -93,21 +43,9 @@
 #define	SBSDIO_FUNC1_SDIOPULLUP		0x1000F
 
 /*
- * CHIPCLKCSR bit layout.
- *
- * The host asks for a clock by writing the matching *_REQ
- * bit. The chip acks by setting the matching *_AVAIL bit.
- * Poll AVAIL after writing REQ to know the backplane clock
- * is up.
- *
- *   ILP  Internal Low-Power clock. Always on; SDIO core only.
- *   ALP  Active Low-Power clock. Lets us read backplane regs.
- *   HT   High-Throughput clock. Lets us write backplane regs
- *        and drive any core's wrap.
- *
- * On a cold chip (boot ROM running) only ILP/ALP is on and HT
- * is gated off. CC.CHIPID reads work on ALP, but CR4
- * wrap.IOCTL writes need HT.
+ * CHIPCLKCSR: write a *_REQ bit, then poll for its *_AVAIL bit.
+ * Under the boot ROM only ILP and ALP run; CC.CHIPID reads work on
+ * ALP, but CR4 wrapper writes need HT.
  */
 #define	SBSDIO_FORCE_ALP		0x01
 #define	SBSDIO_FORCE_HT			0x02
@@ -133,19 +71,8 @@
 #define	 SBSDIO_FUNC1_SLEEPCSR_DEVON_MASK	0x02
 
 /*
- * Address-decoding masks for backplane-routed accesses.
- *
- *   SBSDIO_SB_OFT_ADDR_MASK  Low 15 bits of chip_addr come
- *                            straight from the SDIO offset.
- *   SBSDIO_SB_OFT_ADDR_LIMIT 0x8000. Addresses >= this need
- *                            a window reprogram before the
- *                            next SDIO transaction.
- *   SBSDIO_SB_ACCESS_2_4B_FLAG OR into the SDIO offset for
- *                            2- or 4-byte access. Without
- *                            it, the chip serves 1 byte at a
- *                            time even if CMD53 carries more.
- *   SBSDIO_SBWINDOW_MASK     Upper 17 bits of chip_addr:
- *                            what SBADDR{LOW,MID,HIGH} sets.
+ * Backplane window masks.  Without SBSDIO_SB_ACCESS_2_4B_FLAG in the
+ * offset the chip serves one byte at a time, even for CMD53.
  */
 #define	SBSDIO_SB_OFT_ADDR_MASK		0x07FFF
 #define	SBSDIO_SB_OFT_ADDR_LIMIT	0x08000
@@ -153,13 +80,8 @@
 #define	SBSDIO_SBWINDOW_MASK		0xFFFF8000U
 
 /*
- * Vendor CCCR registers Broadcom adds above the standard
- * CCCR layout (0x00..0x17).
- *
- * BWFM_CARDCAP says which CMD14 (sleep-control) variant the
- * chip supports. BWFM_SEPINT routes the host-wake interrupt
- * out of band on platforms wired that way; this driver does
- * not use it.
+ * Broadcom vendor CCCR registers.  CARDCAP gives the CMD14 (sleep)
+ * variant; SEPINT routes host wake out of band (unused).
  */
 #define	SDIO_CCCR_BWFM_CARDCAP			0xF0
 #define	 SDIO_CCCR_BWFM_CARDCAP_CMD14_SUPPORT	(1u << 1)
@@ -174,35 +96,16 @@
 #define	 SDIO_CCCR_BWFM_SEPINT_OE		(1u << 1)
 #define	 SDIO_CCCR_BWFM_SEPINT_ACT_HI		(1u << 2)
 
-/*
- * Function 1 / Function 2 enable + ready bit masks.
- *
- * The standard SDIO CCCR.IO_EN (offset 0x02) and
- * CCCR.IO_READY (offset 0x03) use bit N to mean "function N
- * enabled" / "function N ready". Linux names these in
- * brcmfmac/sdio.h. We use the same names so grep works
- * against the reference driver.
- */
+/* CCCR IO_EN and IO_READY bits for functions 1 and 2 (brcmfmac names). */
 #define	SDIO_FUNC_ENABLE_1	0x02
 #define	SDIO_FUNC_ENABLE_2	0x04
 #define	SDIO_FUNC_READY_1	0x02
 #define	SDIO_FUNC_READY_2	0x04
 
 /*
- * Chip-internal addresses for the chipcommon ("CC") core.
- *
- * ChipCommon is always the first core on the BCM43xxx
- * backplane. Broadcom uses the same address across the
- * whole family: 0x18000000.
- *
- * CC.CHIPID at offset 0 is the "are you alive" probe
- * register. Low 16 bits hold the chip id (it matches the SDIO
- * CIS prodid). Bits 16..19 hold the revision,
- * 20..23 the package option, 24..27 the core count, and
- * 28..31 the chip (interconnect) type.
- *
- * Linux reads this register right after enabling function 1
- * to prove the backplane window plumbing works.
+ * ChipCommon sits at 0x18000000 on every BCM43xxx.  CC.CHIPID:
+ *   0..15 chip id   16..19 rev   20..23 package
+ *   24..27 cores    28..31 interconnect type
  */
 #define	BWFM_CC_CORE_BASE	0x18000000U
 #define	BWFM_CC_CHIPID		0x00
@@ -212,14 +115,7 @@
 #define	BWFM_CHIPID_PKG(reg)	(((reg) >> 20) & 0xF)
 #define	BWFM_CHIPID_NUMCORES(reg) (((reg) >> 24) & 0xF)
 
-/*
- * BCM chip family IDs as they show up in CC.CHIPID bits 0..15.
- *
- * Linux brcmfmac names some of these in decimal
- * (43430 == 0xa9a6) and some in hex (0x4345). We use the hex
- * register value here so grepping against the wire is easy.
- * That hex value is what the host reads from the chip.
- */
+/* Chip ids as read from CC.CHIPID (Linux names 43430 in decimal). */
 #define	BWFM_CHIP_BCM43430	0xa9a6	/* Linux: BRCM_CC_43430_CHIP_ID */
 #define	BWFM_CHIP_BCM4339	0x4339
 #define	BWFM_CHIP_BCM4345	0x4345	/* BCM43455/43456 silicon family */
@@ -229,22 +125,11 @@
 #define	BWFM_CHIP_BCM4373	0x4373	/* CYW4373 */
 
 /*
- * ARM core type at the chip's compute centre.
- *
- * Picks the passive/active reset sequence we use:
- *
- *   BWFM_ARM_CM3 Cortex-M3, simple MCU. BCM4329, BCM43430,
- *                BCM43439. ARM reset uses SOCRAM's standard
- *                reset bit.
- *   BWFM_ARM_CR4 Cortex-R4, real-time. BCM4345/43455,
- *                BCM4339, BCM4354, BCM4356, BCM4359, BCM4373.
- *                Has its own "rstvec" register. Firmware
- *                load address is not always the ARM reset
- *                vector (we program the vector via CR4 TCM).
- *   BWFM_ARM_CA7 Cortex-A7, application class. Newer chips
- *                (BCM43596, etc.). Listed to cover the three
- *                ARM core ids Linux handles
- *                (BCMA_CORE_ARM_CM3/CR4/CA7).
+ * ARM core type; selects the reset sequence.
+ *   CM3  BCM4329, BCM43430, BCM43439; reset through SOCRAM
+ *   CR4  BCM4339, BCM4345, BCM4354/6, BCM4359, BCM4373; reset
+ *        vector written in TCM
+ *   CA7  newer chips (BCM43596)
  */
 enum bwfm_arm_core {
 	BWFM_ARM_CM3 = 1,
@@ -252,35 +137,12 @@ enum bwfm_arm_core {
 	BWFM_ARM_CA7 = 3,
 };
 
-/*
- * ChipCommon (CC) core register offsets.
- *
- * CC always sits at BWFM_CC_CORE_BASE. Beyond CHIPID at
- * offset 0, we care about EROMPTR at offset 0xFC. That is
- * the pointer to the Enumeration ROM, which lists every
- * core on the backplane. Walking EROM finds the ARM CR4
- * core (and SOCRAM, WLAN, SDIO core) without hardcoding
- * per-chip addresses.
- *
- * Linux uses 0xFC via the struct chipcregs eromptr field.
- * The chip's AHB-style mirror at 0x40C does not exist on
- * the SoC variant we reach over SDIO.
- */
+/* Pointer to the enumeration ROM, which lists every backplane core. */
 #define	BWFM_CC_EROMPTR		0xFC
 
 /*
- * EROM descriptor decode.
- *
- * Each EROM entry is a 32-bit word read at the running EROM
- * pointer (incremented by 4 each read). Linux
- * brcmfmac/chip.c documents the layout. We use the same
- * names so side-by-side review with the reference driver is
- * grep-friendly.
- *
- * The low 4 bits of each entry give its type. Components
- * hold vendor / partnum / rev metadata. Address descriptors
- * hold the core's slave-register-window base and wrapper
- * base. Walking the table builds a per-chip core map.
+ * EROM entries: 32-bit words, type in the low 4 bits.  Layout from
+ * Linux brcmfmac chip.c.
  */
 #define	DMP_DESC_TYPE_MSK	0x0000000F
 #define	 DMP_DESC_EMPTY		0x00000000
@@ -312,16 +174,7 @@ enum bwfm_arm_core {
 #define	 DMP_SLAVE_SIZE_8K	1
 #define	 DMP_SLAVE_SIZE_DESC	3
 
-/*
- * Broadcom core IDs (DMP partnum field).
- *
- * Every ARM-class chip has at least chipcommon + one ARM
- * core + one or more WLAN cores. We name only the ones the
- * firmware uploader and runtime touch.
- *
- * Linux uses these names as-is (include/linux/bcma/bcma.h
- * BCMA_CORE_*). Kept verbatim for grep parity.
- */
+/* Core ids (EROM partnum), from Linux include/linux/bcma/bcma.h. */
 #define	BCMA_CORE_CHIPCOMMON		0x800
 #define	BCMA_CORE_INTERNAL_MEM		0x80E	/* SOCRAM */
 #define	BCMA_CORE_PMU			0x827
@@ -333,29 +186,12 @@ enum bwfm_arm_core {
 #define	BCMA_CORE_SYS_MEM		0x849
 #define	BCMA_CORE_SDIO_DEV		0x829
 
-/*
- * SDIO device-core register offsets. Subset of struct
- * sdpcmd_regs in Linux brcmfmac/sdio.h.
- *
- * Only the fields the chip activate sequence touches are
- * here.
- */
+/* SDIO core registers (struct sdpcmd_regs in Linux brcmfmac sdio.h). */
 #define	BWFM_SD_REG_INTSTATUS		0x020
 
 /*
- * Wrapper register offsets, shared across cores.
- *
- * Every core's wrapper has the same IOCTL and RESETCTL
- * registers. Only the wrap base address changes per core.
- *
- *   BCMA_IOCTL     0x408 Core-specific control bits (clock
- *                        enable, PHY reset for d11, CPU
- *                        halt for ARM).
- *   BCMA_RESET_CTL 0x800 Bit 0 = "place core in reset".
- *
- * ARMCR4_BCMA_IOCTL_CPUHALT is the CR4-only bit we OR into
- * BCMA_IOCTL to keep the Cortex-R4 stopped while we write
- * into its tightly-coupled memory (TCM) banks.
+ * Core wrapper registers, same offsets in every core.  CPUHALT keeps
+ * the CR4 stopped while its TCM is written.
  */
 #define	BCMA_IOCTL			0x408
 #define	 BCMA_IOCTL_CLK			0x0001	/* core clock enable */
@@ -365,16 +201,9 @@ enum bwfm_arm_core {
 #define	ARMCR4_BCMA_IOCTL_CPUHALT	0x0020
 
 /*
- * Chipcommon PMU control register.
- *
- * Lives at chipcommon base + 0x600. Linux uses chipcommon
- * unless the chip has a separate PMU core (ccrev >= 35 with
- * the AOB capability); see bwfm_chip_get_pmu().
- *
- * RES_RELOAD tells the PMU to reload its resource table. On
- * chips whose boot ROM left the resource state partial, the
- * PMU otherwise acks FORCE_HT in CHIPCLKCSR but never asserts
- * HT_AVAIL; after the reload it grants HT.
+ * PMU registers in chipcommon (a separate PMU core on ccrev >= 35
+ * with AOB).  If the boot ROM left the resource state partial, HT_AVAIL
+ * never comes until RES_RELOAD is written.
  */
 #define	BWFM_CC_PMUCONTROL			0x00000600
 #define	 BWFM_CC_PMUCONTROL_RES_MASK		0x00006000
@@ -390,28 +219,11 @@ enum bwfm_arm_core {
 #define	D11_BCMA_IOCTL_PHYRESET		0x0008
 
 /*
- * Per-chip recipe. One row per (family, rev range) Linux
- * brcmfmac supports for SDIO.
- *
- * Match rule: chip_id == CC.CHIPID.low16 AND
- * (chiprev_mask & (1 << chip_rev)) != 0. Linux uses a
- * 32-bit rev_mask because Broadcom respins the same silicon
- * at different revs and switches firmware at rev boundaries.
- * For example, BCM4345 rev 9 uses brcmfmac43456-sdio.bin
- * while revs 6-8 and 10 and up use brcmfmac43455-sdio.bin
- * (revs 0-5 match no row).
- *
- *   ram_base    Chip-internal address where the firmware
- *               blob starts loading. On CR4 chips, also
- *               where we point the ARM rstvec after upload.
- *   fw_name     Short suffix. bwfm_sdio prepends "brcmfmac"
- *               and appends "-sdio.bin" or "-sdio.txt" to
- *               form the firmware(9) request name, following
- *               Linux's brcmfmac*-sdio.{bin,txt} naming.
- *   nvram_board Optional board-specific NVRAM file override.
- *               Some boards need a different antenna trim
- *               from generic ones. NULL means use the default
- *               "brcmfmac<fw_name>-sdio.txt".
+ * Per-chip SDIO table, matched on chip id and (1 << rev) in
+ * chiprev_mask; firmware changes at some revs (BCM4345 rev 9 is
+ * 43456).  ram_base is the firmware load address and CR4 reset
+ * vector.  Firmware is brcmfmac<fw_name>-sdio.bin; nvram_board
+ * overrides the NVRAM file when not NULL.
  */
 struct bwfm_sdio_chip_recipe {
 	uint16_t		chip_id;	/* chip family id */

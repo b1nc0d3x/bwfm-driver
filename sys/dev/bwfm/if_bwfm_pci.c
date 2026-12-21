@@ -5,15 +5,10 @@
  *
  * Broadcom FullMAC PCIe transport glue for bwfm.
  *
- * Needs no kernel patches; COMPATIBILITY.md lists what each bus needs.
- *
- * Matches the BCM43602 and the other BCM43xx PCIe parts by ID, maps
- * BAR0 (the register window) and BAR2 (chip RAM), walks the backplane
- * cores, downloads the firmware into chip RAM and releases the ARM,
- * then hands the shared-memory handshake and the MSGBUF rings to
- * bwfm_pci_msgbuf.c.  The bring-up runs from attach in a kernel thread
- * (hw.bwfm_pci.autostart).  Only the BCM43602 has the full bring-up;
- * the other IDs attach for probing only.
+ * Maps BAR0 (registers) and BAR2 (chip RAM), walks the backplane cores,
+ * loads the firmware and starts the ARM, then hands the shared-memory
+ * handshake and MSGBUF rings to bwfm_pci_msgbuf.c.  Only the BCM43602
+ * has the full bring-up; the other IDs attach for probing only.
  */
 
 #include <sys/param.h>
@@ -67,11 +62,7 @@
 static int bwfm_pci_sysctl_net80211_detach(SYSCTL_HANDLER_ARGS);
 static void bwfm_pci_preinit_dcmds(struct bwfm_pci_softc *sc);
 
-/*
- * Loader tunables for attach-time behaviour.  Any attach-time chip
- * operation that could wedge the host belongs behind a tunable, so a
- * plain reboot (or "set" at the loader prompt) gets the machine back.
- */
+/* Loader tunables.  Attach-time steps that can wedge the host go here. */
 static int bwfm_pci_attach_appu_warm_dflt = 1;
 SYSCTL_NODE(_hw, OID_AUTO, bwfm_pci, CTLFLAG_RD, 0, "bwfm_pci driver tunables");
 SYSCTL_INT(_hw_bwfm_pci, OID_AUTO, attach_appu_warm, CTLFLAG_RDTUN,
@@ -80,11 +71,9 @@ SYSCTL_INT(_hw_bwfm_pci, OID_AUTO, attach_appu_warm, CTLFLAG_RDTUN,
     "Set to 0 in loader.conf to disable if it ever regresses.");
 
 /*
- * Bring the chip all the way up after attach: firmware, msgbuf, WLC_UP and
- * net80211, so the device shows up in net.wlan.devices like any other wifi
- * card and userland only has to create wlan0.  0 leaves the chip down.
- * If it goes wrong at boot, "set hw.bwfm_pci.autostart=0" at the loader
- * prompt.
+ * Bring the chip all the way up after attach (firmware, msgbuf, WLC_UP,
+ * net80211).  0 leaves it down; set hw.bwfm_pci.autostart=0 at the loader
+ * if bring-up hangs at boot.
  */
 static int bwfm_pci_autostart_dflt = 1;
 SYSCTL_INT(_hw_bwfm_pci, OID_AUTO, autostart, CTLFLAG_RDTUN,
@@ -92,23 +81,17 @@ SYSCTL_INT(_hw_bwfm_pci, OID_AUTO, autostart, CTLFLAG_RDTUN,
     "Bring the chip up (firmware, msgbuf, net80211) after attach.  "
     "0 leaves the chip down.");
 /*
- * There is deliberately no tunable that forces bring-up from attach
- * itself: a wedge there combined with a persistent loader.conf setting
- * would make every boot wedge.  Bring-up runs in the autostart thread.
+ * Bring-up always runs in the autostart thread, never in attach, so a hang
+ * cannot block every boot.
  */
 
 /* Vendor IDs. */
 #define	BWFM_PCI_VENDOR_BROADCOM	0x14e4
 
 /*
- * Device IDs.  Names map to the chip family; some IDs are shared
- * across multiple silicon revisions and only the chipid register
- * disambiguates.
- *
- * Linux bwfm_hw_ids.h gives BCM4356 0x43ec and BCM4358 0x43e9, not
- * 0x43a3, and calls 0x4415 BCM43596; both BCM4366 revisions share
- * 0x43c3 (0x43c4/0x43c5 for the 2G/5G parts).  The names below are
- * kept as they are, but the BCM4366C label on 0x4415 does not match.
+ * Device IDs.  Some IDs cover several silicon revisions; the chipid
+ * register tells them apart.  Linux uses 0x43ec for BCM4356, 0x43e9 for
+ * BCM4358 and calls 0x4415 BCM43596.
  */
 #define	BWFM_PCI_DEVICE_BCM4350	0x43a3	/* BCM4350 */
 #define	BWFM_PCI_DEVICE_BCM43602	0x43ba	/* BCM43602 */
@@ -132,20 +115,11 @@ static const struct bwfm_pci_devmatch bwfm_pci_devs[] = {
 };
 
 /*
- * Per-chip parameters.  Bringup / firmware / memory-topology facts that
- * vary across the Broadcom PCIe family.
- *
- * bringup_supported=true means the full bringup chain in
- * bwfm_pci_bringup_sequence() has been implemented + tested for this
- * chip.  false means the chip is probed and warmed up but not brought
- * up (rather than wedge the host trying to run 43602-specific PMU init
- * on a chip that doesn't have those registers).
- *
- * mem_core = ID of the on-chip memory core to power up in
- * enter_download_state.  43602 has SOCRAM (0x80e).  The other
- * entries use 0x81a, called BUF_MEM here, but Linux bcma.h names
- * 0x81a BCMA_CORE_USB20_DEV (memory cores there are INTERNAL_MEM
- * 0x80e and SYS_MEM 0x849), so that ID is unverified.
+ * Per-chip parameters.  bringup_supported is true only where the full
+ * bring-up sequence has been tested; other chips are probed only.
+ * mem_core is the memory core powered up for download: SOCRAM (0x80e) on
+ * the 43602.  0x81a is called BUF_MEM here, but Linux bcma.h names it
+ * USB20_DEV, so it is unverified.
  */
 struct bwfm_pci_chip_info {
 	uint16_t	devid;
@@ -157,10 +131,7 @@ struct bwfm_pci_chip_info {
 };
 
 static const struct bwfm_pci_chip_info bwfm_pci_chip_table[] = {
-	/*
-	 * BCM43602 - Apple A1398, MacBookPro 11,3 / 11,4 / 11,5 / 12,1.
-	 * The fully-tested target.
-	 */
+	/* BCM43602: Apple A1398, MacBookPro11,3-11,5 and 12,1.  Tested. */
 	{ .devid		= BWFM_PCI_DEVICE_BCM43602,
 	  .rambase		= 0x180000,
 	  .mem_core		= 0x80e,	/* BWFM_CORE_SOCRAM */
@@ -170,11 +141,8 @@ static const struct bwfm_pci_chip_info bwfm_pci_chip_table[] = {
 	},
 
 	/*
-	 * Everything else is probe only.  These entries stop the
-	 * driver attempting to run 43602-specific bringup on the wrong
-	 * chip and wedging the host.  Implementing bringup for any of
-	 * these just means filling in the correct rambase + fw + memcore
-	 * and flipping bringup_supported.
+	 * Probe only.  Bring-up needs the right rambase, firmware and
+	 * memory core, then bringup_supported set.
 	 */
 	{ BWFM_PCI_DEVICE_BCM4350,   0x0, 0x81a, "brcmfmac4350_pcie", false,
 	  "4350 - probe only" },
@@ -188,11 +156,7 @@ static const struct bwfm_pci_chip_info bwfm_pci_chip_table[] = {
 	  "4364 - probe only" },
 };
 
-/*
- * Lookup the per-chip info table by device ID.  Returns NULL if the
- * device ID isn't in the table (probe already rejected it, so this
- * only happens with a stale sc->sc_devid: treat as fatal).
- */
+/* Look up the chip table by device ID.  NULL means a stale sc_devid. */
 static const struct bwfm_pci_chip_info *
 bwfm_pci_chip_lookup(uint16_t devid)
 {
@@ -204,40 +168,22 @@ bwfm_pci_chip_lookup(uint16_t devid)
 	return (NULL);
 }
 
-/*
- * BAR layout.  All shipping Broadcom PCIe parts expose two memory
- * BARs: a small control / register window and a larger chip-RAM /
- * shared-memory window.  The control window is required for any
- * register access; the RAM window is required for firmware download
- * and MSGBUF ring storage.
- */
+/* BAR0 is the register window, BAR2 is chip RAM. */
 #define	BWFM_PCI_BAR0_RID	PCIR_BAR(0)
 #define	BWFM_PCI_BAR2_RID	PCIR_BAR(2)
 
 /*
- * BAR0 windowing.  The whole 4 KB BAR0 region is a sliding window onto
- * the chip-side backplane address space.  The window register is PCI
- * config-space offset 0x80 (not a BAR0 offset): write the top 20 bits
- * of the target backplane address there, then read/write at BAR0[low
- * 12 bits] to reach the desired chip register.
- *
- * The PCIe2 core's registers (IRQ mailbox, doorbells) are reached the
- * same way, by pointing the window at the PCIe2 core, as Linux
- * brcmf_pcie_select_core() does.
+ * BAR0 is a 4 KB window onto the backplane.  The window base is set at
+ * PCI config offset 0x80 (not a BAR0 offset); the low 12 bits of the
+ * target address are then used as the BAR0 offset.
  */
 #define	BWFM_PCI_BAR0_WINDOW		0x80
 #define	BWFM_PCI_BAR0_WINDOW_MASK	0xfffff000	/* top 20 bits */
 #define	BWFM_PCI_BAR0_WINDOW_OFF_MASK	0x00000fff	/* low 12 bits */
 
-/*
- * PCI config-space registers of the endpoint (Linux pcie.c
- * BRCMF_PCIE_REG_LINK_STATUS_CTRL 0xBC, read with
- * pci_read_config_dword).  Config space is served by the root complex,
- * so these are not subject to the BAR0 window.
- */
+/* Endpoint config-space registers (Linux pcie.c LINK_STATUS_CTRL). */
 #define	BWFM_PCI_PCIE2_LINK_STATUS_CTRL	0xbc
-#define	BWFM_PCI_PCIE2_LINK_UP		0x00000001	/* low bit of link
-							   status word */
+#define	BWFM_PCI_PCIE2_LINK_UP		0x00000001
 
 /* Backplane core base addresses (AI-style chips). */
 #define	BWFM_BACKPLANE_CHIPCOMMON	0x18000000
@@ -256,16 +202,9 @@ bwfm_pci_chip_lookup(uint16_t devid)
 #define	BWFM_CC_CHIPID_TYPE_MASK	0xf0000000
 
 /*
- * EROM (Enumeration ROM) descriptor layout for AI-style chips.
- * The EROM is a chip-internal table that enumerates every backplane
- * core: the host walks it (via the SBTOPCI window) to find each
- * core's ID, revision, and register base.  We read the EROM start
- * address from ChipCommon[0xfc].
- *
- * Each descriptor is a 32-bit word; the low 4 bits identify the
- * descriptor type.  COMPONENT descriptors come in pairs (id + rev/
- * port-count); ADDRESS descriptors give a core's base address.  EOT
- * marks end-of-table.
+ * EROM descriptors.  The EROM lists every backplane core; its address
+ * is in ChipCommon[0xfc].  The low 4 bits of each word give the type.
+ * COMPONENT descriptors come in pairs, ADDRESS gives a core base.
  */
 #define	BWFM_EROM_DESC_TYPE_MSK		0x0000000fU
 #define	BWFM_EROM_DESC_VALID		0x00000001U
@@ -288,7 +227,7 @@ bwfm_pci_chip_lookup(uint16_t devid)
 #define	BWFM_EROM_SLAVE_TYPE_SWRAP	2
 #define	BWFM_EROM_SLAVE_TYPE_MWRAP	3
 
-/* BCMA core IDs we'll see on BCM43602. */
+/* BCMA core IDs on BCM43602. */
 #define	BWFM_CORE_CHIPCOMMON		0x800
 #define	BWFM_CORE_SOCRAM		0x80e
 #define	BWFM_CORE_D11			0x812
@@ -299,11 +238,7 @@ bwfm_pci_chip_lookup(uint16_t devid)
 #define	BWFM_CORE_ARM_CR4		0x83e
 #define	BWFM_CORE_GCI			0x840
 
-/*
- * Cached core info from EROM walk.  Up to 32 cores is more than any
- * shipping BCM43xx chip has (BCM43602 has ~6); the array doesn't
- * need to grow.  Populated by bwfm_pci_walk_cores().
- */
+/* Cores found by bwfm_pci_walk_cores().  BCM43602 has about 6. */
 #define	BWFM_PCI_MAX_CORES	32
 
 struct bwfm_pci_core {
@@ -314,10 +249,8 @@ struct bwfm_pci_core {
 };
 
 /*
- * Chip IDs as read from the ChipCommon chipid register.  Five-digit
- * parts store the decimal number (BCM43602 is 0xaa52, i.e. 43602),
- * four-digit parts read as the hex digits (BCM4366 is 0x4366).  A
- * BCM43602 rev 1 reads 0x1601aa52: chip 0xaa52, rev 1, 6 cores.
+ * ChipCommon chip IDs.  Five-digit parts store the decimal number
+ * (BCM43602 is 0xaa52), four-digit parts the hex digits (0x4366).
  */
 #define	BWFM_CHIP_BCM43602		0xaa52
 #define	BWFM_CHIP_BCM4350		0x4350
@@ -327,9 +260,8 @@ struct bwfm_pci_core {
 #define	BWFM_CHIP_BCM4366		0x4366
 
 /*
- * Start of BAR0's PCIe2-core fixed-offset region (about 512 bytes at
- * 0x80..0x2ff on BCM43602).  Below it, 0x0..0x7f is the SBTOPCI-windowed
- * region, whose contents change as the window register moves.
+ * Start of the fixed PCIe2-core region in BAR0 (0x80-0x2ff on BCM43602).
+ * 0x0-0x7f follows the window.
  */
 #define	BWFM_PCI_SNAP_BASE	0x80
 
@@ -346,9 +278,7 @@ struct bwfm_pci_softc {
 	bus_space_handle_t	 sc_bar2_h;
 
 	int			 sc_msix_count;
-	bool			 sc_msi;	/* true: MSI fallback when MSI-X
-						   unavailable; false + count=0
-						   means INTx */
+	bool			 sc_msi;	/* MSI; INTx if no vectors */
 	struct resource		*sc_irq;
 	int			 sc_irq_rid;
 	void			*sc_irq_handle;
@@ -358,17 +288,13 @@ struct bwfm_pci_softc {
 	const struct bwfm_pci_chip_info *sc_chip;	/* per-chip params */
 
 	/*
-	 * Chip state.  attach() itself makes no BAR0 access: on Apple
-	 * machines the BCM43602 is held gated until the EC.APWC bit and a
-	 * second step are cleared, and any blind BAR0 read in that state
-	 * master-aborts the host (MCE, then reboot).
+	 * attach() does not touch BAR0: on Apple machines the BCM43602 is
+	 * gated until EC.APWC is set, and a BAR0 read then master-aborts.
 	 */
 	bool			 sc_chip_alive;
 	/*
-	 * Set when bring-up reaches wait_fw_ready, cleared by
-	 * cold_reattach.  Bring-up refuses while it is set: uploading
-	 * over running firmware kills it, and the recovery that follows
-	 * can hang the host.
+	 * Set once bring-up reaches wait_fw_ready, cleared by cold_reattach.
+	 * Uploading over running firmware can hang the host.
 	 */
 	bool			 sc_fw_running;
 	/* The autostart thread is running; detach waits for it. */
@@ -376,12 +302,11 @@ struct bwfm_pci_softc {
 	struct proc		*sc_autostart_proc;
 	/* Firmware image, held from the first upload until detach. */
 	const struct firmware	*sc_fw;
-	/* FW-ready sentinel captured from TCM[ramsize-4] by wait_fw_ready */
+	/* Firmware shared RAM address from TCM[ramsize - 4]. */
 	uint32_t		 sc_fw_sharedram;
 	/*
-	 * RAM size in bytes, captured in bring-up step 4 before firmware is
-	 * loaded.  Later users must use this: bwfm_pci_ramsize_query()
-	 * after firmware boot halts the running CR4.
+	 * RAM size, saved before firmware load.  Querying it after the
+	 * firmware boots halts the CR4.
 	 */
 	uint32_t		 sc_fw_ramsize;
 
@@ -391,23 +316,9 @@ struct bwfm_pci_softc {
 	struct bwfm_pci_msgbuf	 sc_msgbuf;
 
 	/*
-	 * Firmware crash auto-recovery.  The DCMD path bumps
-	 * mb->stat_dcmd_timeout_consec on each timeout and resets it on
-	 * any success.  When it hits sc_crash_recover_threshold we
-	 * enqueue sc_crash_recover_task, which runs bwfm_pci_cold_reattach
-	 * from sc_recover_tq.  Threshold 0 (the default) disables it.
-	 * Timeouts are not proof of a crash: firmware that stops answering
-	 * while being taken down, or after a second upload, looks the same,
-	 * and rebuilding a chip that is still running can hang the host.
-	 * Opt in with the crash_recover_threshold sysctl.
-	 */
-	/*
-	 * Transmit flow rings, made off the transmit path.  net80211 calls
-	 * the transmit routine holding its TX lock, and making a ring means
-	 * waiting for the firmware, so a frame with no ring yet is queued
-	 * here and sc_flow_task makes the ring and sends the queue.  Index
-	 * 0 is data (prio 0), 1 is EAPOL (prio 7).  Sleeping in the transmit
-	 * path would panic with "sleeping thread holds bwfm_pci0_tx_lock".
+	 * Transmit flow ring queues.  net80211 calls transmit holding its
+	 * TX lock and making a ring sleeps, so frames wait here until
+	 * sc_flow_task makes the ring.  Index 0 is data, 1 is EAPOL.
 	 */
 #define	BWFM_PCI_FLOWQ_LEN	64
 	struct mtx		 sc_flowq_mtx;
@@ -415,18 +326,16 @@ struct bwfm_pci_softc {
 	bool			 sc_flowq_busy[2];
 	/* A ring or the pktid table filled; TX_STATUS kicks the flow task. */
 	volatile u_int		 sc_tx_blocked;
-	/* Stations that left our access point, for the flow task. */
+	/* Stations that left the access point, for the flow task. */
 #define	BWFM_PCI_PEER_GONE_MAX	16
 	uint8_t			 sc_peer_gone[BWFM_PCI_PEER_GONE_MAX][6];
 	int			 sc_peer_gone_n;
 	struct task		 sc_flow_task;
 	/*
-	 * The msgbuf gate, under sc_flowq_mtx.  cold_reattach frees the
-	 * rings, the pktid table and the dcmd locks, so it closes the gate,
-	 * waits until no one is inside (sc_gate_busy), and opens it again
-	 * once they are rebuilt.  While it is closed, frames are dropped and
-	 * firmware commands fail with ENXIO, except on the rebuilding thread
-	 * (sc_gate_owner).
+	 * Msgbuf gate, under sc_flowq_mtx.  cold_reattach closes it and
+	 * waits for sc_gate_busy to drain before freeing the rings.  While
+	 * closed, frames are dropped and commands fail with ENXIO except on
+	 * sc_gate_owner.
 	 */
 	bool			 sc_gate_closed;
 	u_int			 sc_gate_busy;
@@ -434,13 +343,14 @@ struct bwfm_pci_softc {
 	bool			 sc_reattaching;
 
 	/*
-	 * Crash recovery runs on its own thread: cold_reattach drains tasks
-	 * on taskqueue_thread, which would never finish if it ran there.
+	 * Firmware crash recovery after sc_crash_recover_threshold DCMD
+	 * timeouts in a row (0 disables).  Runs on its own taskqueue since
+	 * cold_reattach drains taskqueue_thread.
 	 */
 	struct taskqueue	*sc_recover_tq;
 	struct task		 sc_crash_recover_task;
 	uint32_t		 sc_crash_recover_threshold;
-	uint32_t		 sc_crash_recover_events;   /* triggers */
+	uint32_t		 sc_crash_recover_events;
 	u_int			 sc_crash_recover_pending;
 };
 
@@ -450,52 +360,18 @@ struct bwfm_pci_softc {
 #define	BWFM_PCI_DPRINTF(pci_sc, ...)	\
 	BWFM_DPRINTF(&(pci_sc)->bus_sc, BWFM_DEBUG_PCI, __VA_ARGS__)
 
-/* ------------------------------------------------------------------
- * Apple platform unlock.
- *
- * On MacBook Pros with the BCM43602 (A1398 and similar) the chip's
- * PCIe link is held in a clock-gated / disabled state at boot.  Even
- * after a move to D0 via PMCSR, BAR0 cycles return 0xffffffff because
- * the chip's PCIe controller isn't responding.  The DSDT exposes an `APPU`
- * ("AirPort Power Up") method on the parent root-port bridge that
- * performs the unlock:
- *
- *   - sets the bridge's LDIS bit to 0 (link-disable off)
- *   - flips \_SB.PCI0.LPCB.EC.APWC = 1 (Embedded Controller's
- *     AirPort power-control bit)
- *   - polls LACT == 1 && ARPT vendor-ID != 0xFFFF until link
- *     trains and the WiFi device answers config-space reads
- *
- * Method lives on the bridge's ACPI handle, not on the WiFi
- * device's.  We walk one step up the ACPI namespace from the
- * device's handle to reach it.
- *
- * Returns 0 if APPU was found and called (regardless of whether
- * it actually flipped state: its early-return cases are platform
- * policy).  Returns ENOENT if no APPU method exists, in which
- * case we're on a non-Apple platform and don't need the unlock.
- * ------------------------------------------------------------------ */
+/*
+ * Apple platform unlock.  On MacBook Pros with the BCM43602 the PCIe
+ * link is gated at boot and BAR0 reads return 0xffffffff even in D0.
+ * The DSDT APPU method on the parent bridge clears LDIS, sets EC.APWC
+ * and polls until the link trains.
+ */
 
 /*
- * Apple EC port write.
- *
- * On these Apple machines the BCM43602's PCIe memory decoder
- * is gated until the embedded controller's APWC bit (EC RAM byte
- * 0x03, bit 0) is set to 1.  The ACPI AML path to that write is
- * locked behind methods (APPU / _PS0) that also touch the gated
- * chip and master-abort us before completing.
- *
- * Bypass by talking to the EC directly via its standard ACPI I/O
- * ports: 0x62 (data) + 0x66 (cmd/status).  Protocol:
- *   - poll status bit IBF (bit 1) until clear
- *   - command 0x80 (RD_EC) / 0x81 (WR_EC) on port 0x66
- *   - address byte on port 0x62
- *   - data byte on port 0x62 (write) or read after OBF (output
- *     buffer full, bit 0) becomes 1
- *
- * Races with FreeBSD's acpi_ec driver are possible in principle,
- * but at our attach time (kldload of bwfm_pci) no other ACPI
- * activity is reasonably in flight against the EC.
+ * Apple EC access through the ACPI EC ports 0x62 (data) and 0x66
+ * (command/status).  The chip's memory decoder stays gated until EC RAM
+ * byte 0x03 bit 0 (APWC) is set.  The AML paths that set it also touch
+ * the chip and master-abort, so write the EC directly.
  */
 #define	BWFM_EC_DATA	0x62
 #define	BWFM_EC_CMD	0x66
@@ -504,8 +380,8 @@ struct bwfm_pci_softc {
 #define	BWFM_EC_C_RD	0x80		/* command: read EC byte */
 #define	BWFM_EC_C_WR	0x81		/* command: write EC byte */
 
-#define	BWFM_EC_APWC_OFFSET	0x03	/* AirPort Power Control byte */
-#define	BWFM_EC_APWC_BIT	0x01	/* bit 0 */
+#define	BWFM_EC_APWC_OFFSET	0x03	/* AirPort power control */
+#define	BWFM_EC_APWC_BIT	0x01
 
 #if defined(__amd64__) || defined(__i386__)
 static int
@@ -567,7 +443,7 @@ bwfm_pci_ec_write_byte(uint8_t off, uint8_t val)
 	outb(BWFM_EC_DATA, val);
 	return (bwfm_pci_ec_wait_ibf());
 }
-#else  /* non-x86: no PC EC access */
+#else
 static int bwfm_pci_ec_read_byte(uint8_t off __unused,
     uint8_t *out __unused) { return (ENOTSUP); }
 static int bwfm_pci_ec_write_byte(uint8_t off __unused,
@@ -575,30 +451,19 @@ static int bwfm_pci_ec_write_byte(uint8_t off __unused,
 #endif
 
 /*
- * The DSDT APPU method reimplemented in C.
- *
- * The DSDT's warm-up path is RP03._PS0 -> ALPR(0) -> APPU().  APPU's
- * inner loop:
- *   1. Write \_SB.PCI0.LPCB.EC.APWC = 0x01 (the Apple EC APWC bit).
- *   2. Sleep 0xFA = 250ms.
- *   3. Poll for 10s (10 million 100ns Timer ticks / 10ms Sleeps):
- *        (LACT == 1) && (\_SB.PCI0.RP03.ARPT.AVND != 0xFFFF)
- *      LACT = Link Active bit on parent bridge's PCIe LinkStatus.
- *      AVND = chip's PCI vendor ID via ARPT config-space.
- *   4. If poll fails, write APWC=0, sleep 0x0107=263ms, retry up to
- *      5 attempts total.
- *
- * Doing it in C keeps the 10s poll outside the ACPICA interpreter
- * mutex; evaluating APPU through AcpiEvaluateObject() holds that lock
- * long enough to panic with a spin lock held too long.
- *
- * On success the ChipID (BAR0[0x00]) goes from 0xffffffff (cold) to
- * 0xaa52 (BCM43602 warm).
+ * The DSDT APPU method in C:
+ *   1. Set EC.APWC = 1.
+ *   2. Wait 250 ms.
+ *   3. Poll up to 10 s for link active on the parent bridge and the
+ *      chip vendor ID in config space.
+ *   4. On failure set APWC = 0, wait 263 ms, retry (5 attempts).
+ * Evaluating APPU through ACPICA holds the interpreter lock for the
+ * whole poll and panics with a spin lock held too long.
  */
-#define BWFM_APPU_PERST_SLEEP_US   250000    /* 250 ms after APWC=1 */
-#define BWFM_APPU_POLL_INTERVAL_US 10000     /* 10 ms per iter */
-#define BWFM_APPU_POLL_ITERS       1000      /* 1000 * 10ms = 10s */
-#define BWFM_APPU_OFF_SLEEP_US     263000    /* 263 ms between retries */
+#define BWFM_APPU_PERST_SLEEP_US   250000
+#define BWFM_APPU_POLL_INTERVAL_US 10000
+#define BWFM_APPU_POLL_ITERS       1000
+#define BWFM_APPU_OFF_SLEEP_US     263000
 #define BWFM_APPU_MAX_ATTEMPTS     5
 
 static int
@@ -627,15 +492,12 @@ bwfm_pci_apple_appu_warm(struct bwfm_pci_softc *sc)
 			return (error);
 		}
 
-		/* Step 2: 250ms settle after APWC=1. */
+		/* Step 2. */
 		DELAY(BWFM_APPU_PERST_SLEEP_US);
 
 		/*
-		 * Step 3: poll chip PCI vendor ID for 10s.  When the chip
-		 * finishes its ROM boot, its PCI config space starts
-		 * answering with the real VID (0x14e4) instead of 0xffff.
-		 * Config-space reads never wedge (they go through the root
-		 * complex, not the chip's memory decoder), so this is safe.
+		 * Step 3.  Config space answers 0xffff until the chip
+		 * finishes ROM boot, and reads of it cannot wedge.
 		 */
 		link_up = false;
 		for (iter = 0; iter < BWFM_APPU_POLL_ITERS; iter++) {
@@ -660,7 +522,7 @@ bwfm_pci_apple_appu_warm(struct bwfm_pci_softc *sc)
 		    "APPU: attempt %d timed out after 10s - APWC=0 and retry\n",
 		    attempt + 1);
 
-		/* Step 4: retry - APWC=0, sleep 263ms, loop. */
+		/* Step 4. */
 		error = bwfm_pci_ec_read_byte(BWFM_EC_APWC_OFFSET, &b);
 		if (error == 0) {
 			(void)bwfm_pci_ec_write_byte(BWFM_EC_APWC_OFFSET,
@@ -675,28 +537,17 @@ bwfm_pci_apple_appu_warm(struct bwfm_pci_softc *sc)
 	return (ETIMEDOUT);
 }
 
-/* ------------------------------------------------------------------
- * BAR0 windowing helpers.
- *
- * Reads and writes of backplane-side chip registers go through the
- * sliding window register at PCI config offset 0x80.
- *
- * The window register is per-device chip state and no lock guards
- * it; the interrupt path is meant to use only the PCIe2 fixed offsets
- * at 0x90 and above, not the windowed 0x0..0x7f region.
- * ------------------------------------------------------------------ */
+/*
+ * BAR0 window helpers.  No lock guards the window; the interrupt path
+ * uses only the fixed PCIe2 offsets at 0x90 and up.
+ */
 
 static void
 bwfm_pci_set_window(struct bwfm_pci_softc *sc, uint32_t addr)
 {
 	uint32_t want = addr & BWFM_PCI_BAR0_WINDOW_MASK;
 
-	/*
-	 * The window register is at PCI config offset 0x80, not BAR0
-	 * memory offset 0x80; a BAR0 write there does not move the
-	 * window.  The DSDT's WAPS method drives the same register
-	 * through config space.
-	 */
+		/* The DSDT WAPS method moves the window the same way. */
 	pci_write_config(sc->sc_dev, BWFM_PCI_BAR0_WINDOW, want, 4);
 	(void)pci_read_config(sc->sc_dev, BWFM_PCI_BAR0_WINDOW, 4);
 }
@@ -774,28 +625,11 @@ bwfm_pci_chip_alive_cfg(struct bwfm_pci_softc *sc)
 	return (true);
 }
 
-/* ------------------------------------------------------------------
- * EROM (Enumeration ROM) walk.
- *
- * Every AI-style Broadcom chip publishes a table of its backplane
- * cores at the chip-side address held in ChipCommon[0xfc].  Walking
- * the table tells us where each core's registers live and which
- * cores exist on this particular silicon: needed for ARM-CR4 reset,
- * SOCRAM sizing, PCIe2 doorbell setup, and so on.  Without it, the
- * driver would have to hardcode per-chip base addresses; the EROM
- * lets one code path serve every chip.
- *
- * Walker layout:
- *
- *   Each COMPONENT descriptor pair (id + rev/port-counts) is
- *   followed by zero or more MASTER_PORT descriptors then one or
- *   more ADDRESS descriptors.  The first ADDRESS for a component
- *   gives the slave (register) base; we record (id, rev, base) per
- *   core into sc_cores[].
- *
- * Every read goes through the SBTOPCI window, which is slow but only
- * happens once per bring-up.
- * ------------------------------------------------------------------ */
+/*
+ * EROM walk.  Each COMPONENT pair is followed by optional MASTER_PORT
+ * and then ADDRESS descriptors.  Record id, revision, register base and
+ * wrapper base for each core in sc_cores[].
+ */
 
 static const char *
 bwfm_pci_core_name(uint16_t id)
@@ -885,18 +719,14 @@ bwfm_pci_walk_cores(struct bwfm_pci_softc *sc)
 		    BWFM_EROM_COMP_REVISION_S;
 
 		/*
-		 * Walk ADDRESS descriptors.  Each carries a slave-type
-		 * field (bits 6-7) saying whether the address is the
-		 * core's register window (SLAVE), its slave-side wrapper
-		 * (SWRAP), or master-side wrapper (MWRAP).  We capture
-		 * the first SLAVE-type address as `base` and the first
-		 * SWRAP as `wrap`: wrap is what reset/clock control
-		 * goes through.
+		 * ADDRESS descriptors.  Bits 6-7 give the type: take the first
+		 * SLAVE as the register base and the first SWRAP as the
+		 * wrapper used for reset and clock control.
 		 */
 		base = 0;
 		uint32_t wrap = 0;
 		(void)found_addr;
-		for (i = 0; i < 32; i++) {	/* bounded per-component */
+		for (i = 0; i < 32; i++) {
 			uint32_t v;
 			uint8_t t, stype;
 
@@ -966,55 +796,20 @@ eot:
 	return (0);
 }
 
-/* ------------------------------------------------------------------
- * Firmware upload.
- *
- * On BCM43602 the host loads the ARM-CR4 image directly into the
- * chip's SOCRAM via BAR2.  BAR2 is the "TCM" aperture: a flat
- * window onto chip-side memory.  The firmware destination within
- * BAR2 is `rambase`, a per-chip constant (NOT the SOCRAM core's
- * backplane address).  On BCM43602 rambase = 0x180000; per-chip
- * table lives in bwfm_pci_chip_table[].
- *
- * The firmware image is wrapped as the kld bwfm_pci_fw_43602.  It is
- * a raw ARM-CR4 image (no ELF or Mach-O header), about 635 KB and
- * 4-byte aligned, with no relocation table or signature: the loader
- * is expected to know the chip's rambase.  The ARM-CR4 reset vector
- * is the first le32 of the image.
- *
- * The strings at the tail of the image carry the firmware version and
- * feature list (e.g. "43602a1-roml/pcie Version: 7.35.177.61 ..."),
- * and they are logged at upload so dmesg shows which firmware ran.
- * ------------------------------------------------------------------ */
+/*
+ * Firmware upload.  The raw ARM-CR4 image goes into chip RAM through
+ * BAR2 at the per-chip rambase (0x180000 on BCM43602).  The version
+ * strings at the tail of the image are logged.
+ */
 
 #define	BWFM_PCI_FW_43602	"brcmfmac43602_pcie"
-#define	BWFM_PCI_RAMBASE_43602	0x180000	/* per-chip TCM base */
+#define	BWFM_PCI_RAMBASE_43602	0x180000
 #define	BWFM_PCI_FW_VERSTRING_MAX	256
 
 /*
- * Minimal synthetic NVRAM for the BCM43602 on Apple A1398.
- *
- * No per-board NVRAM file is used.  This is the smallest set of fields
- * the firmware needs to complete its boot handshake (writing the
- * shared-memory pointer to BAR2[rambase+ramsize-4]).  Radio
- * calibration (antenna switch tables, PA cal, BT coex) is omitted, so
- * the chip falls back to its on-die fuse defaults: the link works but
- * is not tuned for the board.
- *
- * Field choices:
- *   manfid    = 0x14e4   Broadcom (chip rejects mismatched manfid)
- *   prodid    = 0xaa52   BCM43602 chip ID
- *   devid     = 0x43ba   PCI device ID (cfg space matches)
- *   boardvendor=0x106b   Apple (subv in cfg 0x2C)
- *   boardtype = 0x0152   Apple A1398 SS-device ID
- *   boardrev  = 0x1319   Apple A1398 board revision
- *   sromrev   = 11       SROM v11 format (43602a1 expects this; v12 is
- *                        4378+)
- *   boardflags*          Conservative Apple-style flags from a public
- *                        43602a1 reference NVRAM
- *   macaddr   = template; firmware overwrites from eFuse on boot
- *   ccode/regrev         FCC defaults; net80211 sets real cc later
- *   aa2g / aa5g = 3      Both antenna chains live
+ * Minimal NVRAM for the BCM43602 on Apple A1398: just enough for the
+ * firmware to boot.  Radio calibration is left out, so the chip uses
+ * its fuse defaults.
  */
 static const char bwfm_pci_minimal_nvram[] =
 	"manfid=0x14e4\0"
@@ -1037,23 +832,20 @@ static const char bwfm_pci_minimal_nvram[] =
 	"aga0=2\0"
 	"aga1=2\0"
 	"antswitch=0\0"
-	"\0\0";	/* double-NUL terminator */
+	"\0\0";
 
 /* ARM-CR4 core register offsets used during enter_download_state. */
 #define	BWFM_ARMCR4_BANKIDX	0x40
 #define	BWFM_ARMCR4_BANKPDA	0x4c
 
 /*
- * PCIe2 core "internal config" backdoor: CONFIGADDR is the index
- * register (which internal config word to access); CONFIGDATA is
- * read/write to it.  Live at BAR0[0x120] / BAR0[0x124] when the
- * SBTOPCI window is pointed at the PCIe2 core (chip backplane
- * 0x18003000).  Used to resize the BAR2 aperture so it maps chip
- * TCM; without it a single BAR2 write target-aborts the host.
+ * PCIe2 core internal config access (BAR0 with the window on the PCIe2
+ * core).  BAR2RESIZE must be set before BAR2 can reach chip RAM; a BAR2
+ * write before that target-aborts the host.
  */
 #define	BWFM_PCIE2_CONFIGADDR	0x120
 #define	BWFM_PCIE2_CONFIGDATA	0x124
-#define	BWFM_PCIE2_CFG_BAR2RESIZE	0x4e0	/* internal cfg index */
+#define	BWFM_PCIE2_CFG_BAR2RESIZE	0x4e0
 
 /* ChipCommon clock control and status. */
 #define	BWFM_CC_CLK_CTL_ST		0x1e0
@@ -1080,12 +872,8 @@ static const char bwfm_pci_minimal_nvram[] =
 #define	BWFM_CC_PMU_PLLCONTROL_DATA	0x664
 
 /*
- * BCMA core wrapper registers.  Live at <core->wrap> + offset.
- * IOCTL gates the core's clock + power; RESET_CTL holds it in or
- * brings it out of reset.  These are accessible whenever the
- * backplane interconnect is alive: they're how the host turns
- * cores on, so they must be reachable even when the core itself
- * is off.
+ * BCMA core wrapper registers at core->wrap.  They stay reachable while
+ * the core itself is off.
  */
 #define	BWFM_BCMA_IOCTL		0x408
 #define	BWFM_BCMA_IOCTL_CLK	0x1
@@ -1095,18 +883,15 @@ static const char bwfm_pci_minimal_nvram[] =
 #define	BWFM_ARMCR4_IOCTL_CPUHALT	0x20
 
 /*
- * D11 (802.11 MAC) core IOCTL bits.  Used by chip_set_passive to put
- * D11 into "PHY clock on, PHY reset asserted" before firmware load;
- * without this the WiFi MAC core can interact with shared
- * resources in ways that prevent the ARM-CR4 firmware from
- * completing its early init handshake.
+ * D11 IOCTL bits.  D11 is held with PHY clock on and PHY reset asserted
+ * during download, or the CR4 firmware may not finish early init.
  */
 #define	BWFM_D11_IOCTL_PHYCLOCKEN	0x4
 #define	BWFM_D11_IOCTL_PHYRESET		0x8
 
 /* ARM-CR4 core registers (offsets within core->base). */
 #define	BWFM_ARMCR4_CAP		0x04
-#define	BWFM_ARMCR4_BANKINFO	0x44	/* paired with BANKIDX at 0x40 */
+#define	BWFM_ARMCR4_BANKINFO	0x44
 #define	BWFM_ARMCR4_TCBANB_MASK	0x0000000fU
 #define	BWFM_ARMCR4_TCBBNB_MASK	0x000000f0U
 #define	BWFM_ARMCR4_TCBBNB_SHIFT	4
@@ -1115,17 +900,8 @@ static const char bwfm_pci_minimal_nvram[] =
 #define	BWFM_ARMCR4_BSZ_MULT	8192
 
 /*
- * Take a core out of reset and turn its clock on.  This is the
- * minimal "enable core" sequence for the common case where the
- * core is currently held in reset and we want it running with no
- * special IOCTL flags.
- *
- *   poll wrap+RESET_CTL writing 0 until the reset bit clears
- *   write postreset|CLK to wrap+IOCTL
- *   read wrap+IOCTL to flush
- *
- * Call only once the wrap registers are known to be readable, i.e.
- * the backplane interconnect is alive.
+ * Take a core out of reset with its clock on.  The backplane must be
+ * up so the wrapper registers are readable.
  */
 static int
 bwfm_pci_core_enable(struct bwfm_pci_softc *sc, uint16_t coreid,
@@ -1150,7 +926,7 @@ bwfm_pci_core_enable(struct bwfm_pci_softc *sc, uint16_t coreid,
 
 	bwfm_pci_set_window(sc, wrap);
 
-	/* Poll RESET_CTL: write 0 until bit 0 clears, up to ~2.5 ms. */
+	/* Clear reset, up to about 2.5 ms. */
 	count = 0;
 	while (((v = bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK)) &
@@ -1166,7 +942,6 @@ bwfm_pci_core_enable(struct bwfm_pci_softc *sc, uint16_t coreid,
 	    "core_enable: %s RESET_CTL = 0x%08x after %d poll(s)\n",
 	    bwfm_pci_core_name(coreid), v, count);
 
-	/* Write IOCTL: postreset | CLK. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    postreset | BWFM_BCMA_IOCTL_CLK);
@@ -1179,22 +954,9 @@ bwfm_pci_core_enable(struct bwfm_pci_softc *sc, uint16_t coreid,
 }
 
 /*
- * Release ARM-CR4 from reset, which boots the firmware.
- *
- * BCM43602 path:
- *
- *   1. Reset vector at TCM[0] (BAR2 + rambase + 0).  Already the
- *      first dword of the firmware blob from our upload; we read it
- *      back for logging.
- *   2. ai_coredisable(ARM_CR4, prereset=CPUHALT, reset=0):
- *        - if not in reset: IOCTL = CPUHALT|FGC|CLK ; RESET_CTL = 1 ;
- *          poll until RESET_CTL reads back 1
- *        - in-reset configure: IOCTL = FGC|CLK (no CPUHALT)
- *   3. Poll RESET_CTL writing 0 until reset bit clears.
- *   4. Postreset: IOCTL = CLK only; the CPU starts at rstvec.
- *
- * Once the firmware is up it writes its pciedev_shared_t pointer to
- * BAR2[rambase + ramsize - 4], which the caller polls.
+ * Release the ARM-CR4 from reset to boot the firmware.  The firmware
+ * then writes its shared structure address to BAR2[rambase + ramsize -
+ * 4], which the caller polls.
  */
 static int
 bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
@@ -1220,12 +982,7 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 		return (ENXIO);
 	}
 
-	/*
-	 * Rstvec is the first 4 bytes of the firmware image, a Thumb-2
-	 * B.W instruction that branches to the real entry point.
-	 * load_firmware already put it at BAR2[rambase], so read it back
-	 * from there to log and validate it.
-	 */
+	/* The reset vector is the first word of the image. */
 	{
 	uint32_t rambase = sc->sc_chip ? sc->sc_chip->rambase :
 	    BWFM_PCI_RAMBASE_43602;
@@ -1242,12 +999,8 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 	}
 
 	/*
-	 * Write rstvec at BAR2[0] (chip address 0), where the CR4 fetches
-	 * its first instruction on reset release.  That is a different
-	 * location from BAR2[rambase], where the image was loaded; with
-	 * it uninitialised the CPU fetches garbage and halts.  Linux
-	 * likewise writes the image at tcm + rambase and the reset vector
-	 * at tcm + 0 (brcmf_pcie_buscore_activate).
+	 * The CR4 fetches its first instruction at chip address 0, not at
+	 * rambase.  Linux brcmf_pcie_buscore_activate does the same.
 	 */
 	bus_space_write_4(sc->sc_bar2_t, sc->sc_bar2_h, 0, rstvec);
 	(void)bus_space_read_4(sc->sc_bar2_t, sc->sc_bar2_h, 0);
@@ -1255,19 +1008,11 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 	bwfm_pci_set_window(sc, wrap);
 
 	/*
-	 * Full ai_resetcore(CR4, CPUHALT, 0, 0).  Toggling CPUHALT alone
-	 * is not enough: without asserting RESET_CTL the CR4 resumes
-	 * from wherever it was (firmware macOS left running, or
-	 * a halted state) instead of starting the new image.
-	 *
-	 *   1. IOCTL = CPUHALT | FGC | CLK    (halt CPU, force clock)
-	 *   2. RESET_CTL = 1                  (assert reset), short delay
-	 *   3. IOCTL = FGC | CLK              (in-reset config)
-	 *   4. RESET_CTL = 0                  (deassert), short delay
-	 *   5. IOCTL = CLK only               (running)
+	 * Full core reset.  Clearing CPUHALT alone lets the CR4 resume
+	 * where it was instead of starting the new image.
 	 */
 
-	/* 1. Halt CPU + gate clock (pre-reset). */
+	/* Halt the CPU. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    BWFM_ARMCR4_IOCTL_CPUHALT | BWFM_BCMA_IOCTL_FGC |
@@ -1275,7 +1020,7 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 	(void)bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 
-	/* 2. Assert reset. */
+	/* Assert reset. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    BWFM_BCMA_RESET_CTL_RESET);
@@ -1283,21 +1028,21 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 	DELAY(20);
 
-	/* 3. In-reset config; dropping CPUHALT clears it while in reset. */
+	/* Drop CPUHALT while in reset. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    BWFM_BCMA_IOCTL_FGC | BWFM_BCMA_IOCTL_CLK);
 	(void)bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 
-	/* 4. Deassert reset; the CR4 starts executing. */
+	/* Deassert reset; the CR4 starts. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK, 0);
 	(void)bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 	DELAY(2);
 
-	/* 5. Postreset: drop FGC so clock runs normally. */
+	/* Clock only. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    BWFM_BCMA_IOCTL_CLK);
@@ -1305,7 +1050,6 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 	(void)count;
 
-	/* Read final state for the log. */
 	ioctl = bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 	reset = bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
@@ -1316,10 +1060,7 @@ bwfm_pci_armcr4_release(struct bwfm_pci_softc *sc)
 	return (0);
 }
 
-/*
- * Compute total TCM (chip RAM) size from ARM-CR4 CAP + per-bank
- * BANKINFO registers.  Returns 0 on success and fills *ramsize_p.
- */
+/* Total chip RAM size from the ARM-CR4 CAP and BANKINFO registers. */
 static int
 bwfm_pci_ramsize_query(struct bwfm_pci_softc *sc, uint32_t *ramsize_p)
 {
@@ -1338,7 +1079,7 @@ bwfm_pci_ramsize_query(struct bwfm_pci_softc *sc, uint32_t *ramsize_p)
 	if (cr4_base == 0)
 		return (ENOENT);
 
-	/* CAP + BANKIDX/BANKINFO reads require ARM-CR4 clock on. */
+	/* The CR4 clock must be on to read CAP and BANKINFO. */
 	rc = bwfm_pci_core_enable(sc, BWFM_CORE_ARM_CR4,
 	    BWFM_ARMCR4_IOCTL_CPUHALT);
 	if (rc != 0)
@@ -1385,28 +1126,9 @@ bwfm_pci_ramsize_query(struct bwfm_pci_softc *sc, uint32_t *ramsize_p)
 }
 
 /*
- * Upload the minimal synthetic NVRAM to chip TCM and append the trailer
- * firmware uses to find it:
- *
- *   TCM[rambase + ramsize - nvram_len_padded - 4] = NVRAM bytes
- *   TCM[rambase + ramsize - 4]                    = trailer dword
- *
- *   trailer = (~len_low16) << 16 | (len/4) & 0xffff
- *
- * After ARM release, firmware walks down from TCM end, reads the
- * trailer, validates the inverted-length checksum, then parses the
- * NVRAM bytes preceding it.  The trailer doubles as the handshake
- * cell: firmware overwrites it with its shared-memory structure
- * pointer once init completes, which is what wait_fw_ready polls for.
- *
- * Returns 0 on success.  Run after load_fw and before armcr4_release.
- */
-/*
- * Random-seed prelude, as Linux brcmfmac writes it: 256 bytes of random data
- * followed by an 8-byte {length, magic} footer just below the NVRAM.
- * Off by default (dev.bwfm_pci_nvram_seed_enable): with it on, the
- * BCM43602 firmware never writes sharedram_addr, and the right
- * condition and format for the seed are not known.
+ * Random-seed area as Linux brcmfmac writes it: 256 random bytes and a
+ * {length, magic} footer below the NVRAM.  Off by default: with it on
+ * the BCM43602 firmware never reports ready.
  */
 #define	BWFM_PCI_RANDOM_SEED_LENGTH	0x100u
 #define	BWFM_PCI_RANDOM_SEED_MAGIC	0xfeedc0deu
@@ -1416,6 +1138,11 @@ SYSCTL_INT(_dev, OID_AUTO, bwfm_pci_nvram_seed_enable, CTLFLAG_RWTUN,
     &bwfm_pci_nvram_seed_enable, 0,
     "Emit random-seed prelude in nvram_inject (0=off, 1=on).");
 
+/*
+ * Write the NVRAM to the top of chip RAM with a length trailer in the
+ * last word.  The firmware later replaces the trailer with its shared
+ * structure address.  Run after the firmware upload, before ARM release.
+ */
 static int
 bwfm_pci_nvram_inject(struct bwfm_pci_softc *sc)
 {
@@ -1432,12 +1159,7 @@ bwfm_pci_nvram_inject(struct bwfm_pci_softc *sc)
 	if (error != 0)
 		return (error);
 
-	/*
-	 * Compute padded length.  The blob is built as a series of
-	 * NUL-terminated key=value pairs followed by an extra NUL;
-	 * brcmf treats the final \0\0 as the terminator.  Strip the
-	 * compiler's automatic trailing \0 from sizeof to match.
-	 */
+	/* Drop the trailing NUL sizeof counts; the blob ends in "\0\0". */
 	nvram_len = (uint32_t)(sizeof(bwfm_pci_minimal_nvram) - 1);
 	nvram_len_padded = (nvram_len + 3) & ~3U;
 
@@ -1475,23 +1197,19 @@ bwfm_pci_nvram_inject(struct bwfm_pci_softc *sc)
 	}
 	}
 
-	/* Byte-by-byte write of the NVRAM body. */
 	for (i = 0; i < nvram_len; i++) {
 		bus_space_write_1(sc->sc_bar2_t, sc->sc_bar2_h, off + i,
 		    (uint8_t)bwfm_pci_minimal_nvram[i]);
 	}
-	/* Zero-pad the tail to 4-byte alignment. */
+	/* Pad to 4 bytes. */
 	for (i = nvram_len; i < nvram_len_padded; i++) {
 		bus_space_write_1(sc->sc_bar2_t, sc->sc_bar2_h, off + i, 0);
 	}
 
 	if (use_seed) {
 		/*
-		 * Random-seed footer + entropy layout:
-		 *   [seed_bytes_off .. +0x100) 256 bytes entropy
-		 *   [seed_footer_off .. +8)    {length=0x100, magic=0xfeedc0de}
-		 *   [nvram_off .. +nvram)      key=value\0 pairs
-		 *   [ramsize-4]                NVRAM trailer / handshake cell
+		 * Layout, low to high: 256 random bytes, {0x100, 0xfeedc0de}
+		 * footer, NVRAM, trailer at ramsize - 4.
 		 */
 		arc4random_buf(randbuf, sizeof(randbuf));
 		for (i = 0; i < sizeof(randbuf); i++) {
@@ -1506,13 +1224,7 @@ bwfm_pci_nvram_inject(struct bwfm_pci_softc *sc)
 		    htole32(BWFM_PCI_RANDOM_SEED_MAGIC));
 	}
 
-	/*
-	 * Trailer dword:
-	 *   low16  = dword count of the padded nvram payload
-	 *   high16 = ones' complement of low16
-	 * Firmware reads the trailer, validates ~low16 == high16, and
-	 * trusts the low16 as the dword count to scan back through.
-	 */
+	/* Trailer: low 16 bits dword count, high 16 bits its complement. */
 	{
 		uint16_t dwords = (uint16_t)(nvram_len_padded / 4);
 		uint16_t inv = (uint16_t)~dwords;
@@ -1527,23 +1239,9 @@ bwfm_pci_nvram_inject(struct bwfm_pci_softc *sc)
 }
 
 /*
- * Full reset cycle on SOCRAM, specific to the BCM43602.
- *
- * The 43602's SOCRAM controller caches bus state that goes stale
- * once the firmware has been copied to TCM; without this reset the
- * ARM-CR4 fetches garbage on its first instruction load and faults
- * immediately (the ARM runs but makes no memory writes).
- *
- * Equivalent to brcmf_chip_resetcore(SOCRAM, 0, 0, 0):
- *   1. ai_coredisable: force into reset (IOCTL = FGC|CLK, RESET_CTL=1)
- *   2. in-reset configure (IOCTL = FGC|CLK with reset=0 fields)
- *   3. poll RESET_CTL writing 0 until clear
- *   4. final IOCTL = CLK only
- *
- * bwfm_pci_bringup_sequence calls it as step 5, before
- * load_firmware, and skips the post-upload step 7.  That differs
- * from Linux, which runs this same resetcore on 43602 after the
- * upload, in brcmf_pcie_exit_download_state.
+ * Reset the BCM43602 SOCRAM core, as brcmf_chip_resetcore(SOCRAM).
+ * Without it the CR4 fetches garbage on its first instruction.  This
+ * runs before the upload (bring-up step 5); Linux runs it after.
  */
 static int
 bwfm_pci_exit_download_state(struct bwfm_pci_softc *sc)
@@ -1569,20 +1267,20 @@ bwfm_pci_exit_download_state(struct bwfm_pci_softc *sc)
 
 	bwfm_pci_set_window(sc, wrap);
 
-	/* 1. Pre-reset IOCTL = 0 | FGC | CLK. */
+	/* Pre-reset: FGC | CLK. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    BWFM_BCMA_IOCTL_FGC | BWFM_BCMA_IOCTL_CLK);
 	(void)bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 
-	/* 2. Put in reset. */
+	/* Assert reset. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    BWFM_BCMA_RESET_CTL_RESET);
 	DELAY(20);
 
-	/* 3. Spin until RESET_CTL reads back as 1. */
+	/* Wait for reset to read back as 1. */
 	count = 0;
 	while ((bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK) &
@@ -1592,14 +1290,14 @@ bwfm_pci_exit_download_state(struct bwfm_pci_softc *sc)
 		DELAY(10);
 	}
 
-	/* 4. In-reset configure: IOCTL = FGC|CLK (reset field is 0). */
+	/* In-reset config. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    BWFM_BCMA_IOCTL_FGC | BWFM_BCMA_IOCTL_CLK);
 	(void)bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK);
 
-	/* 5. Release reset: poll writing 0. */
+	/* Release reset. */
 	count = 0;
 	while ((bus_space_read_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_RESET_CTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK) &
@@ -1611,7 +1309,7 @@ bwfm_pci_exit_download_state(struct bwfm_pci_softc *sc)
 		DELAY(50);
 	}
 
-	/* 6. Postreset: IOCTL = CLK only. */
+	/* Clock only. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_BCMA_IOCTL & BWFM_PCI_BAR0_WINDOW_OFF_MASK,
 	    BWFM_BCMA_IOCTL_CLK);
@@ -1625,35 +1323,14 @@ bwfm_pci_exit_download_state(struct bwfm_pci_softc *sc)
 }
 
 /*
- * BCM43602 PMU init tables.  The values are Broadcom's
- * bcm43602_res_updown, bcm43602_res_depend and bcm43602_res_pciewar
- * from hndpmu.c (ISC licence, as shipped in the asuswrt-merlin.ng and
- * FreshTomato router sources), stored here as little-endian bytes.
+ * BCM43602 PMU tables from Broadcom hndpmu.c (ISC licence), stored as
+ * little-endian bytes and walked backwards as si_pmu_res_init does.
  *
- * Broadcom's si_pmu_res_init walks each table backwards, with a
- * per-chip entry count:
- *   updown: count=3   (the last 8 B entry is a zeroed sentinel)
- *   depend: count=4
- *   pciewar: count=8
+ *   res_updown (8 B):   resnum, value for RES_UPDN_TIMER (0x628)
+ *   res_depend, res_pciewar (24 B): res_mask, action, dep_mask, pad
  *
- * res_updown entry layout (8 B):
- *   +0..3: u32 resnum       (only low byte used as resource index)
- *   +4..7: u32 updn_val     (written to RES_UPDN_TIMER 0x628)
- *
- * res_depend / res_pciewar entry layout (24 B each):
- *   +0..3:  u32 res_mask    (bitmap of resources to touch)
- *   +4..7:  u32 action      (0=SET, 1=ADD, 0xff=REMOVE)
- *   +8..11: u32 dep_mask    (dependency bits to apply)
- *   +12..23: padding (zeros)
- *
- * For each entry the walker does, per bit set in res_mask:
- *   RES_TABLE_SEL (0x620) = res_index
- *   read RES_DEP_MASK (0x624) -> cur
- *   apply action(cur, dep_mask) -> new
- *   RES_DEP_MASK (0x624) = new
- *
- * pciewar is applied after depend through the same code path; it
- * adds PCIe-related dependencies on top of the base graph.
+ * For each bit in res_mask: write the index to RES_TABLE_SEL (0x620)
+ * and update RES_DEP_MASK (0x624) per the action.
  */
 
 static const uint8_t bcm43602_res_updown[32] = {
@@ -1720,13 +1397,8 @@ bwfm_pci_pmu_write(struct bwfm_pci_softc *sc, uint32_t off, uint32_t val)
 }
 
 /*
- * Apply one dep-table entry: for each bit set in res_mask, select the
- * resource via RES_TABLE_SEL then RMW its RES_DEP_MASK per action.
- * Actions, as in Broadcom's si_pmu_resdeptbl_upd:
- *   0    = SET    (replace deps)
- *   1    = ADD    (OR in deps)
- *   0xff = REMOVE (clear deps; -1 in Broadcom's int8 field)
- * Only the first nres resources exist on the chip.
+ * Apply one dependency entry.  Actions as si_pmu_resdeptbl_upd:
+ * 0 sets, 1 adds, 0xff removes.  Only the first nres resources exist.
  */
 static void
 bwfm_pci_pmu_dep_apply(struct bwfm_pci_softc *sc, const char *tag,
@@ -1760,10 +1432,8 @@ bwfm_pci_pmu_dep_apply(struct bwfm_pci_softc *sc, const char *tag,
 }
 
 /*
- * BCM43602 PMU init, after si_pmu_res_init in Broadcom's hndpmu.c.
- * On cold silicon this must run before firmware
- * upload so the PMU resource-dependency graph and up/down timers match
- * what the firmware's PA init assumes.
+ * BCM43602 PMU init, after si_pmu_res_init in hndpmu.c.  Must run
+ * before the firmware upload on cold silicon.
  */
 static int
 bwfm_pci_pmu_init_43602(struct bwfm_pci_softc *sc)
@@ -1800,7 +1470,7 @@ bwfm_pci_pmu_init_43602(struct bwfm_pci_softc *sc)
 	    "pmu_init: min_res_mask=0x%08x max_res_mask=0x%08x (before)\n",
 	    reg, val);
 
-	/* res_updown: 3 entries + 1 sentinel; skip resnum == 0. */
+	/* res_updown: 3 entries and a sentinel; skip resnum 0. */
 	for (i = 0; i < 3; i++) {
 		e = bcm43602_res_updown + i * 8;
 		resnum = e[0];
@@ -1814,7 +1484,7 @@ bwfm_pci_pmu_init_43602(struct bwfm_pci_softc *sc)
 		bwfm_pci_pmu_write(sc, BWFM_CC_PMU_RES_UPDN_TIMER, updn);
 	}
 
-	/* res_depend: 4 entries of 24 B, last first as Broadcom does. */
+	/* res_depend: 4 entries, last first. */
 	for (i = 3; i >= 0; i--) {
 		e = bcm43602_res_depend + i * 24;
 		res_mask = e[0] | (e[1] << 8) | (e[2] << 16) | (e[3] << 24);
@@ -1824,7 +1494,7 @@ bwfm_pci_pmu_init_43602(struct bwfm_pci_softc *sc)
 		    dep_mask, nres);
 	}
 
-	/* res_pciewar: 8 entries of 24 B, same walker as depend. */
+	/* res_pciewar: 8 entries. */
 	for (i = 7; i >= 0; i--) {
 		e = bcm43602_res_pciewar + i * 24;
 		res_mask = e[0] | (e[1] << 8) | (e[2] << 16) | (e[3] << 24);
@@ -1848,18 +1518,10 @@ bwfm_pci_pmu_init_43602(struct bwfm_pci_softc *sc)
 }
 
 /*
- * BCM43602 PLL setup, as Broadcom's hndpmu.c does it with
- * si_set_bb_vcofreq_frac(sih, osh, 960, 98, 40): a 960 MHz VCO from
- * the 40 MHz crystal.
- *   PLL_CNTRL_ADDR2 = 24 << 7 | 3 << 4 | 1   = 0x00000c31
- *   PLL_CNTRL_ADDR3 = (98 << 24) / 400000    = 0x0000100e
- *
- * This runs before firmware upload.
- *
- * Access pattern is standard Broadcom PMU indirect:
- *   PLLCONTROL_ADDR (cc+0x660) = plli index
- *   PLLCONTROL_DATA (cc+0x664) = value
- * A dummy read of ADDR barriers the index write.
+ * BCM43602 PLL setup, as hndpmu.c si_set_bb_vcofreq_frac(960, 98, 40):
+ * a 960 MHz VCO from the 40 MHz crystal.  Runs before firmware upload.
+ * PLLCONTROL_ADDR (cc+0x660) takes the index, PLLCONTROL_DATA (cc+0x664)
+ * the value; a read of ADDR orders the index write.
  */
 static int
 bwfm_pci_pll_init_43602(struct bwfm_pci_softc *sc)
@@ -1899,7 +1561,7 @@ bwfm_pci_pll_init_43602(struct bwfm_pci_softc *sc)
 		(void)bwfm_pci_pmu_read(sc, BWFM_CC_PMU_PLLCONTROL_ADDR);
 		bwfm_pci_pmu_write(sc, BWFM_CC_PMU_PLLCONTROL_DATA,
 		    pll_writes[i].val);
-		/* Read back for logging: re-select, then read data. */
+		/* Read back for the log. */
 		bwfm_pci_pmu_write(sc, BWFM_CC_PMU_PLLCONTROL_ADDR,
 		    pll_writes[i].idx);
 		(void)bwfm_pci_pmu_read(sc, BWFM_CC_PMU_PLLCONTROL_ADDR);
@@ -1910,11 +1572,8 @@ bwfm_pci_pll_init_43602(struct bwfm_pci_softc *sc)
 	}
 
 	/*
-	 * PLL update: set PMU_CTL bit 0x400 (PCTL_PLL_PLLCTL_UPD, as in
-	 * Broadcom's si_pmu_pllupd) after the PLLCTL writes, which makes
-	 * the PLL adopt the new values.  Without it the
-	 * PLLCTL registers hold the values but the running PLL keeps
-	 * its previous programming.
+	 * Set PCTL_PLL_PLLCTL_UPD (0x400), as si_pmu_pllupd, so the running
+	 * PLL takes the new values.
 	 */
 	{
 		uint32_t pmu_ctl = bwfm_pci_pmu_read(sc, BWFM_CC_PMU_CTRL);
@@ -1937,12 +1596,8 @@ static int bwfm_pci_enter_download_state_generic(struct bwfm_pci_softc *sc);
 static int bwfm_pci_load_firmware(struct bwfm_pci_softc *sc);
 
 /*
- * Poll TCM[ramsize - 4] for the FW-ready sentinel.  Firmware writes
- * the shared-RAM address there once initialized.  Poll loop is
- * 5s / 50ms.
- *
- * Returns 0 on success (and stashes sentinel in sc->sc_fw_sharedram),
- * ETIMEDOUT if the sentinel stays 0 after `timeout_ms`.
+ * Poll TCM[ramsize - 4] until the firmware writes its shared RAM
+ * address there.  Saves it in sc_fw_sharedram; ETIMEDOUT otherwise.
  */
 static int
 bwfm_pci_wait_fw_ready(struct bwfm_pci_softc *sc, uint32_t ramsize,
@@ -1954,15 +1609,12 @@ bwfm_pci_wait_fw_ready(struct bwfm_pci_softc *sc, uint32_t ramsize,
 	int i, iters = timeout_ms / 50;
 
 	for (i = 0; i < iters; i++) {
-		DELAY(50000);	/* 50 ms */
+		DELAY(50000);
 		sharedram_addr = bus_space_read_4(sc->sc_bar2_t, sc->sc_bar2_h,
 		    rambase + ramsize - 4);
 		/*
-		 * Non-zero alone is insufficient: nvram_inject just wrote a
-		 * trailer there and FW hasn't overwritten yet.  Require
-		 * the value to be a TCM address inside
-		 * [rambase, rambase+ramsize).  For rambase=0 chips
-		 * this permits any low address as a valid sentinel.
+		 * The NVRAM trailer is there until the firmware replaces
+		 * it, so require an address inside chip RAM.
 		 */
 		if (sharedram_addr >= rambase &&
 		    sharedram_addr < rambase + ramsize) {
@@ -1987,18 +1639,14 @@ bwfm_pci_wait_fw_ready(struct bwfm_pci_softc *sc, uint32_t ramsize,
  * With debug output on, each step logs "STARTING" and "DONE", so if a
  * step wedges the machine the last STARTING line names it.
  *
- * Steps:
- *   1. no chip reset; see below
- *   2. core_walk, which populates sc_cores[]
- *   3. (none)
- *   4. PMU and PLL init (chip specific), then ramsize_query
- *   5. enter_download_state (BANKPDA 5,7 cleared), plus the SOCRAM
- *      reset on the 43602
- *   6. load_firmware, the image to TCM
- *   7. exit_download_state; skipped, see below
- *   8. nvram_inject, NVRAM to high TCM
- *   9. armcr4_release, reset vector written and CPUHALT off
- *  10. wait_fw_ready, polling the ramsize-4 sentinel (5s)
+ *   2. core_walk
+ *   4. PMU and PLL init, ramsize_query
+ *   5. enter_download_state; SOCRAM reset on the 43602
+ *   6. load_firmware
+ *   7. exit_download_state (skipped)
+ *   8. nvram_inject
+ *   9. armcr4_release
+ *  10. wait_fw_ready
  */
 static int
 bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
@@ -2008,11 +1656,8 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 	int rc;
 
 	/*
-	 * Per-chip gate.  Bring-up is implemented only for the BCM43602;
-	 * running the 43602-specific PMU init, PLL init and SOCRAM bank
-	 * power-up on other chip families wedges the backplane, so refuse
-	 * early.  The bwfm_pci_chip_table comments say what each chip
-	 * needs before bringup_supported can be set.
+	 * Only the BCM43602 is supported.  Its PMU, PLL and SOCRAM steps
+	 * wedge the backplane on other chips.
 	 */
 	if (sc->sc_chip == NULL || !sc->sc_chip->bringup_supported) {
 		device_printf(dev,
@@ -2024,10 +1669,7 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 		return (EOPNOTSUPP);
 	}
 
-/*
- * One bring-up step: log it, run it, stop the sequence on failure.  The
- * quarter-second pauses either side are settle time for the chip.
- */
+/* One bring-up step, with a 250 ms settle before and after. */
 #define BRINGUP_STEP(n, name, expr) do {                                  \
 	BWFM_PCI_DPRINTF(sc,                                              \
 	    "bringup: step %d " name " STARTING\n", (n));                 \
@@ -2043,12 +1685,7 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 	pause("bringup", hz / 4);                                         \
 } while (0)
 
-	/*
-	 * Cold-chip pre-flight before any step.  Use the config-space
-	 * test: a BAR0-based check itself wedges on a cold backplane,
-	 * while config space is served by the root complex and always
-	 * returns.
-	 */
+	/* A BAR0 check wedges on a cold backplane; use config space. */
 	if (!bwfm_pci_chip_alive_cfg(sc)) {
 		device_printf(dev,
 		    "bringup: refusing - PCIe cfg-space says chip is absent "
@@ -2057,33 +1694,25 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 	}
 
 	/*
-	 * Mark the chip alive for the bring-up; on failure we clear it
-	 * so later steps don't blindly touch BAR0.
+	 * Mark the chip alive for the bring-up; a failure clears it
+	 * so later steps do not touch BAR0.
 	 */
 	sc->sc_chip_alive = true;
 
 	/*
-	 * No chip reset here: once the config-space check passes the chip
-	 * is warm, and a watchdog reset wedged the bus on real hardware.
+	 * No chip reset: the chip is warm once the config check passes,
+	 * and a watchdog reset wedged the bus on real hardware.
 	 */
 	BRINGUP_STEP(2, "core_walk (EROM)", bwfm_pci_walk_cores(sc));
 
 	if (sc->sc_devid == BWFM_PCI_DEVICE_BCM43602) {
-		/*
-		 * PMU init: Broadcom's resource-dependency and up/down timer
-		 * tables for the BCM43602.  Must happen before firmware
-		 * upload; the firmware's PA init assumes it.
-		 */
+		/* Must run before the firmware upload. */
 		BRINGUP_STEP(4, "pmu_init_43602 (PMU tables)",
 		    bwfm_pci_pmu_init_43602(sc));
-		/* PLL setup, as Broadcom's si_set_bb_vcofreq_frac. */
 		BRINGUP_STEP(4, "pll_init_43602 (PLL setup)",
 		    bwfm_pci_pll_init_43602(sc));
 	} else {
-		/*
-		 * Other chip families: skip PMU + PLL init entirely.
-		 * Chip defaults are expected to be usable.
-		 */
+		/* Other chips: rely on chip defaults. */
 		BWFM_PCI_DPRINTF(sc,
 		    "bringup: step 4 pmu_init + pll_init SKIPPED "
 		    "(no chip-specific tables ported)\n");
@@ -2097,32 +1726,22 @@ bwfm_pci_bringup_sequence(struct bwfm_pci_softc *sc)
 		BRINGUP_STEP(5, "enter_download_state (BANKIDX 5,7 zero)",
 		    bwfm_pci_enter_download_state(sc));
 		/*
-		 * SOCRAM reset before firmware upload.  Linux brcmfmac
-		 * resets it after the copy instead; here that wipes TCM
-		 * (see step 7).
+		 * SOCRAM reset before the upload.  Linux does it after,
+		 * which wipes TCM here (see step 7).
 		 */
 		BRINGUP_STEP(5, "sysmem_reset_pre (SOCRAM resetcore)",
 		    bwfm_pci_exit_download_state(sc));
 	} else {
-		/*
-		 * Generic download-state entry: enable the chip's memory
-		 * core (BUF_MEM 0x81a) and halt the ARM CR4.  No
-		 * SOCRAM bank power-up or sysmem reset; both are 43602
-		 * specific.
-		 */
+		/* Enable the memory core and halt the CR4; no bank power-up. */
 		BRINGUP_STEP(5, "enter_download_state_generic",
 		    bwfm_pci_enter_download_state_generic(sc));
 	}
 
 	BRINGUP_STEP(6, "load_firmware", bwfm_pci_load_firmware(sc));
 	/*
-	 * Step 7 exit_download_state is omitted: SOCRAM RESET_CTL=1 after
-	 * the upload can wipe TCM on some 43602 silicon revisions.
-	 * armcr4_release rewrites only TCM[0] (rstvec), so the ARM
-	 * branches into zeroed memory, hard-faults and spins in its
-	 * exception handler (IOCTL=0x1, no TCM writes, the sentinel never
-	 * changes).  sysmem_reset_pre in step 5 already does the SOCRAM
-	 * resetcore, before the copy.
+	 * Skip step 7: a SOCRAM reset after the upload can wipe TCM on some
+	 * 43602 revisions, and the ARM then faults in zeroed memory.  Step 5
+	 * already did the reset.
 	 */
 	BWFM_PCI_DPRINTF(sc, "bringup: step 7 exit_download_state SKIPPED "
 	    "(post-fw SOCRAM reset destroys TCM contents)\n");
@@ -2149,7 +1768,7 @@ fail:
 	return (rc);
 }
 
-/* An int knob read locklessly elsewhere: store it atomically. */
+/* Store an int knob atomically; it is read without a lock. */
 static int
 bwfm_pci_sysctl_int_atomic(SYSCTL_HANDLER_ARGS)
 {
@@ -2165,14 +1784,9 @@ bwfm_pci_sysctl_int_atomic(SYSCTL_HANDLER_ARGS)
 }
 
 /*
- * BCM43602 pre-upload step.  Before writing the firmware to BAR2 we
- * must clear the Power-Down-Aware bit on SOCRAM banks 5 and 7,
- * otherwise those banks stay powered off and any BAR2 write that
- * targets them generates a chip-side Target Abort which propagates
- * back to the host PCIe bridge and hangs the bus.
- *
- * The mechanism is per-bank: BANKIDX selects bank, BANKPDA = 0
- * disables PDA gating.
+ * BCM43602 download state.  Clear the PDA bit on SOCRAM banks 5 and 7
+ * so they are powered; a BAR2 write to an unpowered bank target-aborts
+ * and hangs the bus.
  */
 static int
 bwfm_pci_enter_download_state(struct bwfm_pci_softc *sc)
@@ -2194,9 +1808,8 @@ bwfm_pci_enter_download_state(struct bwfm_pci_softc *sc)
 	}
 
 	/*
-	 * Each core's IOCTL.CLK must be on before touching its registers,
-	 * or the backplane routes the transactions nowhere.  SOCRAM for
-	 * the TCM writes; ARM-CR4 halted so BANKIDX/BANKPDA are reachable.
+	 * Clock on SOCRAM for the TCM writes, and on the halted CR4 so
+	 * BANKIDX and BANKPDA respond.
 	 */
 	rc = bwfm_pci_core_enable(sc, BWFM_CORE_SOCRAM, 0);
 	if (rc != 0) {
@@ -2213,14 +1826,14 @@ bwfm_pci_enter_download_state(struct bwfm_pci_softc *sc)
 		return (rc);
 	}
 
-	/* Bank 5: clear PDA. */
+	/* Bank 5. */
 	bwfm_pci_set_window(sc, cr4_base);
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_ARMCR4_BANKIDX & BWFM_PCI_BAR0_WINDOW_OFF_MASK, 5);
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_ARMCR4_BANKPDA & BWFM_PCI_BAR0_WINDOW_OFF_MASK, 0);
 
-	/* Bank 7: clear PDA. */
+	/* Bank 7. */
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
 	    BWFM_ARMCR4_BANKIDX & BWFM_PCI_BAR0_WINDOW_OFF_MASK, 7);
 	bus_space_write_4(sc->sc_bar0_t, sc->sc_bar0_h,
@@ -2233,13 +1846,8 @@ bwfm_pci_enter_download_state(struct bwfm_pci_softc *sc)
 }
 
 /*
- * Generic version of enter_download_state for chips that use BUF_MEM
- * (0x81a; see the chip table note, bcma.h calls it USB20_DEV) instead
- * of SOCRAM.  A single BUF_MEM aperture is assumed, so no
- * bank power-up is needed: enable the clock and halt the CPU so the
- * upload sees stable TCM.
- *
- * Uses sc->sc_chip->mem_core for the memory core ID.
+ * Download state for chips with a single memory core (sc_chip->mem_core):
+ * enable it and halt the CPU.
  */
 static int
 bwfm_pci_enter_download_state_generic(struct bwfm_pci_softc *sc)
@@ -2301,11 +1909,7 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 	{
 		const char *fwname = (sc->sc_chip && sc->sc_chip->fw_name) ?
 		    sc->sc_chip->fw_name : BWFM_PCI_FW_43602;
-		/*
-		 * Keep the image from the first upload until detach, so a
-		 * later re-upload never goes back to firmware(9), which may
-		 * have to load the module from disk.
-		 */
+		/* Keep the image until detach so re-uploads skip firmware(9). */
 		if (sc->sc_fw == NULL)
 			sc->sc_fw = firmware_get(fwname);
 		fw = sc->sc_fw;
@@ -2318,10 +1922,8 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 		}
 	}
 	/*
-	 * Firmware images are not always a multiple of 4 bytes (635449
-	 * bytes for v7.35.177.61, one byte past the last dword).  The
-	 * ARM-CR4 never fetches past the last symbol, so the tail word is
-	 * zero-padded and the whole upload is done in dwords.
+	 * The image need not be a multiple of 4 bytes; the last word is
+	 * zero-padded and the upload is done in words.
 	 */
 
 	bar2_size = rman_get_size(sc->sc_bar2);
@@ -2337,14 +1939,8 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 	}
 
 	/*
-	 * Power up TCM before writing.  On 43602 this powers up SOCRAM
-	 * banks 5+7; on generic chips it just enables the
-	 * BUF_MEM aperture.  Skipping means BAR2 writes hit unpowered
-	 * mem and the chip Target-Aborts, hanging host PCIe.
-	 *
-	 * Bring-up step 5 already ran the same helper, but calling it
-	 * again is harmless (core_enable polls RESET_CTL until 0, then
-	 * sets IOCTL).
+	 * Power the chip RAM before writing, or BAR2 writes target-abort.
+	 * Step 5 did this already; repeating it is harmless.
 	 */
 	{
 		int (*enter_fn)(struct bwfm_pci_softc *) =
@@ -2355,11 +1951,7 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 			return (EIO);
 	}
 
-	/*
-	 * Log what is about to be uploaded.  The reset vector
-	 * (first 4 bytes) is the Thumb-2 branch the ARM-CR4 takes on
-	 * release.  Version string is at the tail.
-	 */
+	/* Log the reset vector and the version string. */
 	resetintr = le32toh(((const uint32_t *)fw->data)[0]);
 	memset(verstr, 0, sizeof(verstr));
 	vs_off = fw->datasize > sizeof(verstr) ?
@@ -2381,10 +1973,7 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 		bus_space_write_4(sc->sc_bar2_t, sc->sc_bar2_h,
 		    dst_off + i * 4, le32toh(src[i]));
 	}
-	/*
-	 * Tail word: copy the unaligned trailing bytes into a zero-
-	 * initialized stack word, write as one 32-bit BAR2 store.
-	 */
+	/* Last partial word, zero-padded. */
 	if (fw->datasize & 3) {
 		uint32_t tail = 0;
 		const uint8_t *tail_src = (const uint8_t *)fw->data +
@@ -2400,12 +1989,7 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 	bus_space_barrier(sc->sc_bar2_t, sc->sc_bar2_h,
 	    dst_off, nwords * 4, BUS_SPACE_BARRIER_WRITE);
 
-	/*
-	 * Spot-check the upload: verify first, middle, and last
-	 * dwords survived the write.  BAR2 is one big aperture; a
-	 * silent drop usually affects the whole window, so the spot
-	 * check catches the common failure mode.
-	 */
+	/* Check the first, middle and last words. */
 	mismatches = 0;
 	{
 		size_t probes[3];
@@ -2434,32 +2018,14 @@ bwfm_pci_load_firmware(struct bwfm_pci_softc *sc)
 	return (mismatches == 0 ? 0 : EIO);
 }
 
-/* ------------------------------------------------------------------
- * Recovery paths.
- *
- * On Apple machines the BCM43602's PCIe memory decoder stays gated
- * until the platform unlock above completes, and any BAR0 read while
- * it is gated triggers a Master Abort and a Machine Check,
- * which on x86 is an instant reboot with no panic message.  Chip-side
- * operations are therefore explicit steps that check for a live chip
- * first.  They all log through device_printf so the trail lands in
- * dmesg.
- * ------------------------------------------------------------------ */
+/*
+ * Recovery paths.  On Apple machines a BAR0 read before the platform
+ * unlock causes a machine check, so each step checks for a live chip first.
+ */
 
 /*
- * PCIe D-state transition: D0 -> D3hot -> D0.
- *
- * This hangs the kernel on a cold BCM43602 backplane: the D3hot
- * transition or the D0 restore starts PCIe retraining that never
- * completes on cold silicon, blocking config-space access
- * indefinitely.  Only use it once the chip is known to be warm.
- *
- * PCIe PM spec:
- *   D3hot: main power off, aux power on.  Config-space and PCIe
- *          link only.  Chip's internal state may reset.
- *   D0:    full power, chip runs normally.
- *
- * It does not warm a cold chip.
+ * PCIe D0 -> D3hot -> D0 cycle.  Hangs on a cold BCM43602: the link
+ * never retrains.  Use only on a warm chip; it does not warm one.
  */
 static int
 bwfm_pci_apple_dstate_cycle(struct bwfm_pci_softc *sc)
@@ -2478,19 +2044,19 @@ bwfm_pci_apple_dstate_cycle(struct bwfm_pci_softc *sc)
 	    "dstate_cycle: PMCSR before = 0x%04x (state=D%d)\n",
 	    pmcsr, pmcsr & PCIM_PSTAT_DMASK);
 
-	/* Enter D3hot: main power off, keep aux power. */
+	/* D3hot. */
 	pci_write_config(sc->sc_dev, pm_cap + PCIR_POWER_STATUS,
 	    (pmcsr & ~PCIM_PSTAT_DMASK) | 0x3, 2);
-	DELAY(100000);  /* 100ms dwell in D3hot (spec min 10ms) */
+	DELAY(100000);
 	pmcsr = pci_read_config(sc->sc_dev, pm_cap + PCIR_POWER_STATUS, 2);
 	device_printf(sc->sc_dev,
 	    "dstate_cycle: PMCSR in D3 = 0x%04x (state=D%d)\n",
 	    pmcsr, pmcsr & PCIM_PSTAT_DMASK);
 
-	/* Return to D0. */
+	/* D0. */
 	pci_write_config(sc->sc_dev, pm_cap + PCIR_POWER_STATUS,
 	    pmcsr & ~PCIM_PSTAT_DMASK, 2);
-	DELAY(10000);  /* 10ms recovery */
+	DELAY(10000);
 	pmcsr = pci_read_config(sc->sc_dev, pm_cap + PCIR_POWER_STATUS, 2);
 	device_printf(sc->sc_dev,
 	    "dstate_cycle: PMCSR after = 0x%04x (state=D%d)\n",
@@ -2499,24 +2065,10 @@ bwfm_pci_apple_dstate_cycle(struct bwfm_pci_softc *sc)
 }
 
 /*
- * Cold-resume path: after S3 removes power to the chip the fw is dead
- * and every DCMD hangs.  Rebuild the whole stack in-kernel:
- *   1. Tear the stale msgbuf state down (DMA rings, ISR, mbufs).
- *   2. DSDT APPU warm sequence via EC APWC (safe on cold chip).
- *   3. PCIe D0 -> D3 -> D0 nudge.
- *   4. Verify chip cfg-space liveness.
- *   5. Re-point BAR0_WIN1 at CHIPCOMMON.
- *   6. Full bring-up: core_walk, PMU, PLL, ramsize, firmware upload,
- *      NVRAM, armcr4 release and wait_fw_ready.
- *   7. msgbuf_attach: fresh DMA rings, rebind ISR, post rx buffers.
- *   8. WLC_UP.
- *   9. preinit dcmds: event_msgs, mpc, scan timers, txbf.
- *
- * net80211 is intentionally not torn down.  wlan0 stays present as an
- * ifnet, sc_ic_attached stays true; wpa_supplicant's SIOCS80211 fd
- * survives.  The VAP's next iv_op after resume will find sc_wlc_up
- * true again, the fw ready to accept SET_SSID, and re-associate
- * naturally without needing userland to re-create the interface.
+ * Rebuild after the firmware is lost (S3, crash): tear down msgbuf,
+ * run the APPU sequence, cycle D-states, check the chip, then redo
+ * bring-up, msgbuf_attach, WLC_UP and the preinit commands.  net80211
+ * stays attached, so wlan0 and wpa_supplicant survive.
  */
 static int	bwfm_pci_cold_rebuild(struct bwfm_pci_softc *);
 static void	bwfm_pci_gate_close(struct bwfm_pci_softc *);
@@ -2539,10 +2091,7 @@ bwfm_pci_cold_reattach(struct bwfm_pci_softc *sc)
 
 	device_printf(dev, "cold_reattach: starting full chip rebuild\n");
 
-	/*
-	 * Keep transmit out of the rings and pktid table while they are
-	 * freed and rebuilt.  The gate stays closed if the rebuild fails.
-	 */
+	/* The gate stays closed if the rebuild fails. */
 	bwfm_pci_gate_close(sc);
 	rc = bwfm_pci_cold_rebuild(sc);
 	if (rc == 0)
@@ -2561,12 +2110,9 @@ bwfm_pci_cold_rebuild(struct bwfm_pci_softc *sc)
 	int rc;
 
 	/*
-	 * The firmware may still be running: a hung dcmd does not mean a
-	 * dead ARM, and D3hot does not reset this chip (PMCSR
-	 * No_Soft_Reset is set).  Stop it mastering the bus before its
-	 * rings are freed, or it keeps writing into memory the kernel
-	 * has handed back.  bringup_sequence turns mastering back on
-	 * once the ARM is halted and the new image is in place.
+	 * The firmware may still run: a hung command does not mean a dead
+	 * ARM, and D3hot does not reset this chip (No_Soft_Reset).  Stop
+	 * bus mastering before freeing its rings.  Bring-up turns it back on.
 	 */
 	pci_disable_busmaster(dev);
 	bwfm_pci_msgbuf_detach(sc);
@@ -2618,14 +2164,7 @@ bwfm_pci_cold_rebuild(struct bwfm_pci_softc *sc)
 
 	bwfm_pci_preinit_dcmds(sc);
 
-	/*
-	 * Chip is fully back but net80211's VAP still believes it's in
-	 * whatever state it was before the tear-down.  Force each vap to
-	 * INIT so the next userland scan/assoc request walks the state
-	 * machine cleanly against the fresh fw.  wpa_supplicant sees
-	 * SIOCG80211(SSID) come back empty, treats it as a link drop, and
-	 * reissues its own re-association without needing to be restarted.
-	 */
+	/* Put each vap in INIT so the next scan or association starts clean. */
 	if (BWFM_IC_UP(&sc->bus_sc)) {
 		struct ieee80211vap *vap;
 		TAILQ_FOREACH(vap, &sc->bus_sc.sc_ic.ic_vaps, iv_next)
@@ -2637,8 +2176,8 @@ bwfm_pci_cold_rebuild(struct bwfm_pci_softc *sc)
 }
 
 /*
- * Queue crash recovery.  Detach sets sc_dying and takes the queue away
- * under sc_flowq_mtx, so nothing can be queued on a queue being freed.
+ * Queue crash recovery.  Detach sets sc_dying and drops the queue under
+ * sc_flowq_mtx.
  */
 static void
 bwfm_pci_queue_recover(struct bwfm_pci_softc *sc)
@@ -2653,11 +2192,8 @@ bwfm_pci_queue_recover(struct bwfm_pci_softc *sc)
 }
 
 /*
- * Called from msgbuf.c on every DCMD timeout after it bumps
- * mb->stat_dcmd_timeout_consec.  Checks the softc-level threshold
- * and enqueues the crash-recover task at most once per burst.
- * Idempotent: task body clears sc_crash_recover_pending on exit so a
- * subsequent burst re-arms.
+ * Called from msgbuf.c on each DCMD timeout.  Queue recovery once the
+ * threshold is reached; the task clears the pending flag when done.
  */
 void
 bwfm_pci_maybe_queue_crash_recover(struct bwfm_pci_softc *sc)
@@ -2676,13 +2212,7 @@ bwfm_pci_maybe_queue_crash_recover(struct bwfm_pci_softc *sc)
 	bwfm_pci_queue_recover(sc);
 }
 
-/*
- * Firmware crash auto-recovery taskqueue callback.  Runs on
- * sc_recover_tq after the DCMD timeout path bumps
- * mb->stat_dcmd_timeout_consec past sc_crash_recover_threshold.  Body
- * runs bwfm_pci_cold_reattach; the pending flag is
- * flipped back to false so a subsequent crash burst re-arms.
- */
+/* Crash recovery task: same as the cold_reattach sysctl. */
 static void
 bwfm_pci_crash_recover_task(void *ctx, int pending __unused)
 {
@@ -2723,9 +2253,7 @@ bwfm_pci_attach_sysctls(struct bwfm_pci_softc *sc)
 	    "hang the host.");
 }
 
-/* ------------------------------------------------------------------
- * Newbus glue
- * ------------------------------------------------------------------ */
+/* Newbus glue. */
 
 static const struct bwfm_pci_devmatch *
 bwfm_pci_lookup(device_t dev)
@@ -2809,13 +2337,13 @@ bwfm_pci_alloc_irq(struct bwfm_pci_softc *sc)
 	if (pci_alloc_msix(sc->sc_dev, &count) == 0 && count >= 1) {
 		sc->sc_msix_count = count;
 		sc->sc_msi = false;
-		sc->sc_irq_rid = 1;	/* MSI-X starts at RID 1. */
+		sc->sc_irq_rid = 1;
 	} else if (pci_alloc_msi(sc->sc_dev, &count) == 0 && count >= 1) {
 		sc->sc_msix_count = 0;
 		sc->sc_msi = true;
 		sc->sc_irq_rid = 1;
 	} else {
-		/* Legacy INTx: usable; some platforms can't route MSI. */
+		/* INTx. */
 		sc->sc_msix_count = 0;
 		sc->sc_msi = false;
 		sc->sc_irq_rid = 0;
@@ -2847,17 +2375,14 @@ bwfm_pci_free_irq(struct bwfm_pci_softc *sc)
 	sc->sc_msi = false;
 }
 
-/* -----------------------------------------------------------------
- * Bus ops for bwfm.c integration.  bwfm.c (the FullMAC core shared
- * with the SDIO and USB transports) calls these wrappers; PCIe uses
- * msgbuf DCMDs instead of BCDC, so txctl/rxctl are BCDC-only and
- * return ENXIO.  txdata goes out through the msgbuf flow rings.
- * ----------------------------------------------------------------- */
+/*
+ * Bus ops for bwfm.c.  PCIe uses msgbuf commands, not BCDC, so txctl
+ * and rxctl return ENXIO.
+ */
 static int
 bwfm_pci_bs_txctl(struct bwfm_softc *bsc __unused, const void *buf __unused,
     size_t len __unused)
 {
-	/* BCDC-specific control path.  Msgbuf uses DCMD ring instead. */
 	return (ENXIO);
 }
 
@@ -2869,30 +2394,13 @@ bwfm_pci_bs_rxctl(struct bwfm_softc *bsc __unused, void *buf __unused,
 }
 
 /*
- * The flow ring a frame goes out on: its destination and priority.
+ * Pick the flow ring for a frame: peer address and priority.
  *
- * A station sends everything to its access point, whatever the 802.3
- * destination, so it keys every ring on the AP alone, one per priority.
- * For broadcast and multicast this matters: with ff:ff:ff:ff:ff:ff as
- * the peer the chip finds no SCB, skips the PTK, sends the frame in the
- * clear, and the AP deauthenticates us with reason 6 ("class 2 frame
- * from nonauthenticated STA").  Linux brcmfmac's indirect address mode
- * also ignores the destination, but keys one ring per AC fifo
- * (prio2fifo), not per priority.
- *
- * An access point keys unicast on the station it is for, and sends all
- * broadcast and multicast on one broadcast ring at priority 0, as Linux
- * does in direct address mode.
- *
- * EAPOL (ethertype 0x888e) rides a ring of its own at priority 7
- * (voice / TID 7).  After bwfm_set_key installs the PTK the chip
- * encrypts the peer's data ring; a handshake frame queued on it would
- * go out encrypted and the other side would keep replaying message 3.
- * The TID-7 ring is this driver's choice (Linux brcmfmac classifies
- * EAPOL as priority 0 and instead waits for it to drain before
- * installing keys); the firmware is believed to treat it as an EAPOL
- * bypass path, sent unencrypted whatever the key state, which is what
- * 802.11i requires for messages 2 and 4.
+ * A station keys every ring on its AP; with the broadcast address as
+ * peer the chip finds no SCB, sends in the clear, and the AP deauths
+ * (reason 6).  An AP keys unicast on the station and sends broadcast on
+ * one ring at priority 0.  EAPOL gets its own ring at priority 7, which
+ * the firmware appears to send in the clear once the PTK is installed.
  */
 static void
 bwfm_pci_tx_key(struct bwfm_softc *bsc, const uint8_t *eh, uint8_t key[6],
@@ -2915,10 +2423,7 @@ bwfm_pci_tx_key(struct bwfm_softc *bsc, const uint8_t *eh, uint8_t key[6],
 		memcpy(key, vap->iv_bss->ni_bssid, 6);
 }
 
-/*
- * Enter and leave the msgbuf gate.  A caller that cannot enter drops its
- * frame or fails its command.
- */
+/* Enter and leave the msgbuf gate.  On failure drop the frame or command. */
 bool
 bwfm_pci_gate_enter(struct bwfm_pci_softc *sc)
 {
@@ -2943,11 +2448,9 @@ bwfm_pci_gate_exit(struct bwfm_pci_softc *sc)
 }
 
 /*
- * Close the gate and wait until no one is inside, then drop the frames
- * still queued for the flow task: the rings they wait for are about to
- * go.  The calling thread keeps passing the gate, so the rebuild can
- * send its own firmware commands.  Must not run on taskqueue_thread,
- * because it drains sc_flow_task there.
+ * Close the gate, wait until it is empty, and drop frames queued for the
+ * flow task.  The calling thread still passes the gate.  Must not run on
+ * taskqueue_thread, since it drains sc_flow_task there.
  */
 static void
 bwfm_pci_gate_close(struct bwfm_pci_softc *sc)
@@ -2984,10 +2487,9 @@ bwfm_pci_gate_open(struct bwfm_pci_softc *sc)
 }
 
 /*
- * Delete the rings of stations that have left, then make the rings
- * queued frames are waiting for and send them, each on its own ring.
- * Runs on taskqueue_thread, where waiting for the firmware is allowed.
- * A frame whose ring cannot be made is dropped.
+ * Delete rings of stations that left, then make the rings queued frames
+ * wait for and send them.  Runs on taskqueue_thread.  A frame whose ring
+ * cannot be made is dropped.
  */
 static void
 bwfm_pci_flow_task(void *arg, int pending __unused)
@@ -3062,8 +2564,8 @@ bwfm_pci_tx_resume(struct bwfm_pci_softc *sc)
 }
 
 /*
- * A station left our access point: delete its rings.  Event context may
- * not sleep, so queue the address for the flow task.
+ * A station left the access point.  Event context cannot sleep, so queue
+ * the address for the flow task.
  */
 static void
 bwfm_pci_bs_peer_gone(struct bwfm_softc *bsc, const uint8_t mac[6])
@@ -3095,7 +2597,7 @@ bwfm_pci_bs_txdata(struct bwfm_softc *bsc, struct mbuf *m)
 		if (dr != 0) {
 			if (m != NULL)
 				m_freem(m);
-			/* EAGAIN == host mgmt/ctl frame: drop, report sent. */
+			/* EAGAIN: host management frame, drop it. */
 			return (dr == EAGAIN ? 0 : dr);
 		}
 	}
@@ -3116,10 +2618,8 @@ bwfm_pci_bs_txdata(struct bwfm_softc *bsc, struct mbuf *m)
 		bool kick = false;
 
 		/*
-		 * Frames wait in order behind a ring that is being made, so
-		 * while the queue is busy every frame of its priority joins
-		 * it, whatever its destination; the task sends each to its
-		 * own ring.
+		 * While the queue is busy every frame of this priority joins
+		 * it to keep order; the task sends each to its own ring.
 		 */
 		mtx_lock(&sc->sc_flowq_mtx);
 		if (sc->sc_gate_closed) {
@@ -3285,10 +2785,8 @@ bwfm_pci_attach(device_t dev)
 	}
 
 	/*
-	 * Prepare the shared bwfm_softc so bwfm_attach() can run later,
-	 * once the firmware is running and msgbuf is up.  bwfm.c expects
-	 * the transport to initialise these mutexes; they survive attach
-	 * failures and are used by any ctlrx thread bwfm.c starts.
+	 * Set up the shared bwfm_softc for a later bwfm_attach().  The
+	 * transport owns these mutexes.
 	 */
 	sc->bus_sc.sc_dev = dev;
 	sc->bus_sc.sc_bus_ops = &bwfm_pci_bus_ops;
@@ -3297,15 +2795,8 @@ bwfm_pci_attach(device_t dev)
 	TAILQ_INIT(&sc->bus_sc.sc_ctl_pending);
 
 	/*
-	 * Transition to D0 before any device-side access.  On Apple
-	 * machines the EFI handoff parks the BCM43602 in D3-cold; without
-	 * this the very first BAR0 register write faults the host CPU
-	 * before any error-recovery layer can catch it.
-	 *
-	 * pci_set_powerstate goes through config space (PMCSR), which is
-	 * always reachable regardless of device state.  After the write
-	 * the PCI spec mandates up to a 10ms settle window for D3hot->D0;
-	 * 10ms covers both the spec-mandated path and the D3cold case.
+	 * Go to D0 first.  On Apple machines EFI leaves the BCM43602 in
+	 * D3cold and the first BAR0 write faults the host.  Wait 10 ms.
 	 */
 	{
 		int pstate_before = pci_get_powerstate(dev);
@@ -3325,12 +2816,8 @@ bwfm_pci_attach(device_t dev)
 
 	pci_enable_busmaster(dev);
 	/*
-	 * Explicitly enable memory-space decoding in the PCI Command
-	 * register.  bus_alloc_resource_any(SYS_RES_MEMORY) is meant
-	 * to do this implicitly via the platform's resource-activation
-	 * path, but behind the Apple A1398 PCH bridges it does not get
-	 * set, and every BAR0 read returns 0xffffffff (the device replies
-	 * "Unsupported Request" because its memory decoder is off).
+	 * Behind the Apple A1398 PCH bridges memory decoding is not
+	 * enabled by the resource allocation, and BAR0 reads 0xffffffff.
 	 */
 	pci_enable_io(dev, SYS_RES_MEMORY);
 	{
@@ -3351,15 +2838,10 @@ bwfm_pci_attach(device_t dev)
 		goto fail;
 
 	/*
-	 * The Apple AML methods (APPU, the bridge's _PS0, ARPT._PS0) are
-	 * never evaluated: they poll a hardware bit (LACT, link active)
-	 * for up to 10 seconds under the ACPICA interpreter mutex, past
-	 * FreeBSD's spin-lock-held-too-long limit.  Apple's AML assumes
-	 * Darwin's more permissive interpreter locking.  The APPU warm
-	 * sequence below is a C reimplementation instead.
-	 *
-	 * Until then the BAR0 window may not reach chip registers, so log
-	 * only what config space says, plus the BAR sizes.
+	 * The Apple AML methods (APPU, the bridge's _PS0, ARPT._PS0) poll
+	 * for up to 10 s under the ACPICA interpreter mutex and trip the
+	 * spin lock timeout, so they are not evaluated; the APPU sequence
+	 * is done in C below.  Until then log only config space.
 	 */
 	{
 		const char *irqkind = sc->sc_msix_count > 0 ? "MSI-X" :
@@ -3380,20 +2862,15 @@ bwfm_pci_attach(device_t dev)
 	}
 
 	/*
-	 * No BAR0 register access from attach().  On Apple machines the
-	 * BCM43602's PCIe memory decoder stays gated after EC.APWC=1
-	 * alone, and any blind bus_space_read_4 on BAR0 master-aborts
-	 * the host (MCE, then an immediate reboot with no panic message).
-	 *
-	 * Everything chip-side waits until the warm sequence below has
-	 * run; the rest of the bring-up then happens in the autostart
-	 * thread started at the end of attach, so kldload always finishes
-	 * cleanly.
+	 * No BAR0 access in attach: on Apple machines a read before the
+	 * warm sequence below causes a machine check.  Bring-up runs later
+	 * in the autostart thread.
 	 */
 	/*
 	 * Firmware crash-recovery task.  Off by default (threshold 0); see
 	 * sc_crash_recover_threshold.
 	 */
+	/* Crash recovery task; off unless the threshold is set. */
 	TASK_INIT(&sc->sc_crash_recover_task, 0,
 	    bwfm_pci_crash_recover_task, sc);
 	sc->sc_recover_tq = taskqueue_create("bwfm_pci_recover", M_WAITOK,
@@ -3406,22 +2883,13 @@ bwfm_pci_attach(device_t dev)
 	TASK_INIT(&sc->sc_flow_task, 0, bwfm_pci_flow_task, sc);
 	sc->sc_crash_recover_threshold = 0;
 
-	/* After the gate's mutex: sysctl handlers send firmware commands. */
+	/* After the gate mutex: sysctl handlers send firmware commands. */
 	bwfm_pci_attach_sysctls(sc);
 
 	/*
-	 * Run the APPU warm sequence now, before anything touches BAR0.
-	 * After a normal EFI boot the chip is already warm and this
-	 * returns on the first ~10ms poll; a cold chip (after a wedge, or
-	 * a deep S5 wake) gets up to 5 attempts of 10s each.
-	 *
-	 * APPU is EC port I/O and a config-space poll only, with no BAR0
-	 * writes, so unlike a watchdog reset it cannot wedge a
-	 * cold chip.
-	 *
-	 * If APPU fails after all retries, attach still succeeds; the chip
-	 * just is not usable until something else warms it (a macOS boot,
-	 * a power cycle).
+	 * Run the APPU sequence before any BAR0 access.  A warm chip
+	 * answers on the first poll.  On failure attach still succeeds and
+	 * the sysctls remain for manual recovery.
 	 */
 	{
 		int do_appu = bwfm_pci_attach_appu_warm_dflt;
@@ -3443,7 +2911,7 @@ bwfm_pci_attach(device_t dev)
 			device_printf(dev, "attach: APPU warm succeeded.\n");
 		}
 
-		/* Then dstate_cycle and chip_probe, both config space only. */
+		/* Then dstate_cycle and chip_probe, config space only. */
 		rc = bwfm_pci_apple_dstate_cycle(sc);
 		if (rc != 0) {
 			device_printf(dev,
@@ -3474,15 +2942,8 @@ bwfm_pci_attach(device_t dev)
 	}
 
 	/*
-	 * Point BAR0_WIN1 (PCI cfg 0x80) at CHIPCOMMON (0x18000000) so
-	 * BAR0[0..0x1000) MMIO reads land on ChipCommon registers (CHIPID
-	 * at BAR0[0], CAPS at BAR0[4], and so on), which later code
-	 * assumes.  Otherwise BAR0 shows whatever the firmware or previous
-	 * OS left in WIN1, typically 0x18003000 (the PCIe2 core), whose
-	 * offset 0 reads 0xffffffff and looks like a cold chip.
-	 *
-	 * The config-space write is safe even with BAR0 cold, since config
-	 * space is served by the root complex, not the chip.
+	 * Point the BAR0 window at ChipCommon.  It is often left at the
+	 * PCIe2 core, whose offset 0 reads 0xffffffff like a cold chip.
 	 */
 	pci_write_config(dev, BWFM_PCI_BAR0_WINDOW, 0x18000000, 4);
 	(void)pci_read_config(dev, BWFM_PCI_BAR0_WINDOW, 4);
@@ -3525,11 +2986,8 @@ bwfm_pci_detach(device_t dev)
 	struct bwfm_softc *bsc = &sc->bus_sc;
 
 	/*
-	 * Refuse detach while net80211 still holds callbacks into our module
-	 * text.  Mirrors SDIO/USB transports: `ifconfig wlan0 destroy` must
-	 * happen first, then `sysctl dev.bwfm_pci.N.net80211_detach=1`, only
-	 * then `kldunload bwfm_pci` (or `devctl detach`).  Without this the
-	 * next iv_op after our text vanishes panics the box.
+	 * Refuse while net80211 is attached: destroy wlan0 and run the
+	 * net80211_detach sysctl first.
 	 */
 	if (BWFM_IC_UP(bsc)) {
 		device_printf(dev,
@@ -3539,10 +2997,7 @@ bwfm_pci_detach(device_t dev)
 		return (EBUSY);
 	}
 
-	/*
-	 * Mark dying and take the recovery queue away in one step,
-	 * then let a running recovery finish.
-	 */
+	/* Mark dying and drop the recovery queue, then wait for a run. */
 	{
 		struct taskqueue *tq = NULL;
 
@@ -3561,29 +3016,14 @@ bwfm_pci_detach(device_t dev)
 	}
 
 	/*
-	 * Teardown ordering (reverse of attach, LIFO):
-	 *
-	 *   1. Set sc_dying + wake in-flight DCMD sleepers so any caller
-	 *      currently blocked in a DCMD bails through the
-	 *      sc_dying check before we destroy the mutex it sleeps on.
-	 *   2. If chip is up, send WLC_DOWN so fw stops autonomous DMA
-	 *      (event bursts, scan results) before we tear the ISR down.
-	 *   3. msgbuf_detach: masks chip interrupt, unbinds ISR, drains
-	 *      event task, reclaims RX/TX/event/flow DMA rings + mbufs,
-	 *      destroys msgbuf-internal mutexes/cv/sx.
-	 *   4. Drain the bwfm.c taskqueue tasks (scan_done, link, assoc,
-	 *      disassoc, post_assoc) and our flow task.  They fire from the
-	 *      msgbuf ISR path via bwfm_handle_event, and the ISR is now
-	 *      unbound.  Drain unconditionally: the task structs live in
-	 *      the zeroed softc, so draining one never initialised or
-	 *      never queued is a no-op.
-	 *   5. Free IRQ and BARs (msgbuf_unbind_intr already tore down the
-	 *      handler; free_irq just releases SYS_RES_IRQ and the MSI/MSI-X
-	 *      vectors).
-	 *   6. Destroy the sc_ctl_mtx / sc_mtx pair from attach.  Must come
-	 *      after step 1 (no sleepers left).
-	 *   7. pci_disable_busmaster (config space only, safe after the BARs
-	 *      are released; no chip MMIO past this point).
+	 * Teardown, reverse of attach:
+	 *   1. Set sc_dying and wake command sleepers.
+	 *   2. WLC_DOWN if the chip is up.
+	 *   3. msgbuf_detach.
+	 *   4. Drain the bwfm.c tasks and the flow task.
+	 *   5. Free the IRQ and BARs.
+	 *   6. Destroy sc_ctl_mtx and sc_mtx.
+	 *   7. pci_disable_busmaster.
 	 */
 
 	atomic_store_bool(&bsc->sc_dying, true);
@@ -3593,64 +3033,40 @@ bwfm_pci_detach(device_t dev)
 		mtx_lock(&bsc->sc_ctl_mtx);
 		TAILQ_FOREACH(r, &bsc->sc_ctl_pending, link)
 			wakeup(r);
-		/*
-		 * Wait for any caller blocked in a dcmd to bail
-		 * through the sc_dying check before we destroy the mutex
-		 * they sleep on.  Each wakeup (or the 1s timeout) rechecks
-		 * sc_dying, so the wait is bounded.
-		 */
+		/* Wait for command sleepers to see sc_dying (1 s each). */
 		while (bsc->sc_in_flight_dcmd != 0)
 			(void)mtx_sleep(&bsc->sc_in_flight_dcmd,
 			    &bsc->sc_ctl_mtx, 0, "bwfmdcd", hz);
 		mtx_unlock(&bsc->sc_ctl_mtx);
 	}
-	/* Let a bring-up in progress stop at its next step. */
+	/* A bring-up in progress stops at its next step. */
 	bwfm_kproc_wait(&sc->sc_autostart_proc);
 
 	/*
-	 * Best-effort chip quiesce: WLC_DOWN before killing the ISR so fw
-	 * stops autonomous DMA (event bursts, scan results, per-flowring
-	 * beacon delivery) that would otherwise hit a torn-down landing
-	 * zone.  Skip if bringup never fired: no chip context to quiesce
-	 * and the DCMD would just error.  Ignore return: chip may already
-	 * be halted, and by this point the alternative is limping past.
-	 *
-	 * Note: sc_wlc_up mirrors fw pub->up state (set by the autostart
-	 * thread and bwfm.c's post-WLC_UP paths).
+	 * WLC_DOWN so the firmware stops event and scan DMA before the ISR
+	 * goes.  The result is ignored; the chip may already be halted.
 	 */
 	if (BWFM_WLC_UP(bsc)) {
 		(void)bwfm_pci_msgbuf_dcmd_set_int(sc, BWFM_C_DOWN, 0);
 		atomic_store_bool(&bsc->sc_wlc_up, false);
 	}
 
-	/*
-	 * The flow task sends queued frames through the msgbuf rings and
-	 * pktid table, so shut transmit out before they are freed.
-	 */
+	/* Shut transmit out before the rings and pktid table are freed. */
 	if (mtx_initialized(&sc->sc_flowq_mtx))
 		bwfm_pci_gate_close(sc);
 
 	/*
-	 * WLC_DOWN does not stop the firmware writing completions and RX
-	 * data into host memory.  Stop it mastering the bus before the
-	 * rings and posted mbufs are freed, as cold_reattach does.
+	 * WLC_DOWN does not stop completion and RX DMA, so stop bus
+	 * mastering before the rings are freed.
 	 */
 	pci_disable_busmaster(dev);
 
-	/*
-	 * msgbuf teardown.  Idempotent: safe to call even if
-	 * msgbuf_attach was never fired (mb->attached is false in a
-	 * freshly zeroed softc; detach short-circuits).
-	 */
+	/* Safe if msgbuf was never attached. */
 	bwfm_pci_msgbuf_detach(sc);
 
 	/*
-	 * Drain bwfm.c's task queue callbacks.  bwfm_detach (called by
-	 * the user via net80211_detach sysctl before us) tore down the
-	 * ieee80211com but did NOT drain these tasks: that's our job on
-	 * the transport side (mirrors USB's bwfm_usb_teardown).  ISR is
-	 * unbound at this point (msgbuf_detach did it), so no new
-	 * enqueues can happen from the interrupt path.
+	 * Drain the bwfm.c tasks; bwfm_detach does not.  The ISR is
+	 * already unbound.
 	 */
 	bwfm_rx_close(bsc);
 	bwfm_drain_tasks(bsc);
@@ -3673,12 +3089,7 @@ bwfm_pci_detach(device_t dev)
 		sc->sc_fw = NULL;
 	}
 
-	/*
-	 * Destroy the transport-owned mutexes last.  bwfm.c documents
-	 * that these are the transport's responsibility (see the comment
-	 * on bwfm_softc.sc_mtx / sc_ctl_mtx).  All in-flight sleepers
-	 * bailed in step 1; no other codepath can touch these now.
-	 */
+	/* The transport owns these mutexes; no sleepers remain. */
 	if (mtx_initialized(&bsc->sc_ctl_mtx))
 		mtx_destroy(&bsc->sc_ctl_mtx);
 	if (mtx_initialized(&bsc->sc_mtx))
@@ -3687,10 +3098,10 @@ bwfm_pci_detach(device_t dev)
 	return (0);
 }
 
-/* ------------------------------------------------------------------
- * MSGBUF accessors: bridge functions consumed by bwfm_pci_msgbuf.c.
- * Kept here so that file needs no visibility into bwfm_pci_softc.
- * ------------------------------------------------------------------ */
+/*
+ * Accessors for bwfm_pci_msgbuf.c, so it needs no view of
+ * bwfm_pci_softc.
+ */
 uint32_t
 bwfm_pci_msgbuf_pcie2_base(struct bwfm_pci_softc *sc)
 {
@@ -3733,10 +3144,8 @@ uint32_t
 bwfm_pci_msgbuf_ramsize(struct bwfm_pci_softc *sc)
 {
 	/*
-	 * Return the cached value.  bwfm_pci_ramsize_query halts the
-	 * ARM CR4 (BWFM_ARMCR4_IOCTL_CPUHALT) to read the TCM BANKINFO;
-	 * after bring-up that would kill the running firmware and hang
-	 * the host on the next TCM access.
+	 * Use the cached value: the query halts the CR4 and would kill the
+	 * running firmware.
 	 */
 	if (sc->sc_fw_ramsize != 0)
 		return (sc->sc_fw_ramsize);
@@ -3781,10 +3190,8 @@ bwfm_pci_msgbuf_event_up(struct bwfm_pci_softc *sc, const uint8_t *payload,
 	if (!BWFM_IC_UP(&sc->bus_sc))
 		return;
 	/*
-	 * Msgbuf event buffer layout: 14 B Ethernet header + 10 B
-	 * bwfm_ethhdr + 48 B bwfm_event_msg + data.  bwfm_handle_event
-	 * expects `evpos` = offset of the event_msg = 24.  Events come
-	 * only on the firmware's event ring; data frames never get here.
+	 * Event frame: 14 B Ethernet header, 10 B bwfm_ethhdr, 48 B
+	 * bwfm_event_msg, data.  The event_msg starts at offset 24.
 	 */
 	if (!bwfm_is_event_frame(payload, len) || !bwfm_rx_enter(&sc->bus_sc))
 		return;
@@ -3814,7 +3221,7 @@ bwfm_pci_msgbuf_rx_up(struct bwfm_pci_softc *sc, struct mbuf *m, int rssi_dbm)
 #endif
 }
 
-/* The msgbuf layer's rx buffer pool is whole again after a shortage. */
+/* The msgbuf rx buffer pool is full again after a shortage. */
 void
 bwfm_pci_msgbuf_rx_starved(struct bwfm_pci_softc *sc)
 {
@@ -3848,12 +3255,12 @@ bwfm_pci_preinit_dcmds(struct bwfm_pci_softc *sc)
 	uint32_t v;
 	int error;
 
-	/* GET revinfo (informational). */
+	/* Informational. */
 	error = bwfm_pci_msgbuf_dcmd_get_int(sc, BWFM_C_GET_REVINFO, &v);
 	device_printf(sc->sc_dev,
 	    "preinit: GET revinfo=0x%08x (err=%d)\n", v, error);
 
-	/* GET ver (informational). */
+	/* Informational. */
 	memset(buf, 0, sizeof(buf));
 	rlen = sizeof(buf);
 	error = bwfm_pci_msgbuf_dcmd_get_var(sc, "ver", buf, &rlen);
@@ -3863,17 +3270,14 @@ bwfm_pci_preinit_dcmds(struct bwfm_pci_softc *sc)
 		    "preinit: GET ver=\"%s\"\n", (char *)buf);
 	}
 
-	/* SET mpc=1. */
 	v = htole32(1);
 	error = bwfm_pci_msgbuf_dcmd_set_var(sc, "mpc", &v, sizeof(v));
 	device_printf(sc->sc_dev,
 	    "preinit: SET mpc=1 (err=%d)\n", error);
 
 	/*
-	 * GET current event_msgs, add the events we handle, SET back.
-	 * Add the same set the SDIO path uses: the 43602 firmware's
-	 * defaults do not include ESCAN_RESULT, so adding only E_IF
-	 * leaves scans silent.
+	 * Add the handled events to event_msgs.  The 43602 defaults lack
+	 * ESCAN_RESULT, so use the same set as SDIO.
 	 */
 	memset(evmask, 0, sizeof(evmask));
 	rlen = sizeof(evmask);
@@ -3891,7 +3295,7 @@ bwfm_pci_preinit_dcmds(struct bwfm_pci_softc *sc)
 	SETBIT(evmask, BWFM_E_DEAUTH);
 	SETBIT(evmask, BWFM_E_TYPE_SET_SSID);
 	SETBIT(evmask, BWFM_E_TYPE_JOIN);
-	SETBIT(evmask, BWFM_E_AUTH_IND);	/* access point stations */
+	SETBIT(evmask, BWFM_E_AUTH_IND);	/* AP mode */
 	SETBIT(evmask, BWFM_E_DEAUTH_IND);
 	SETBIT(evmask, BWFM_E_ASSOC_IND);
 	SETBIT(evmask, BWFM_E_REASSOC_IND);
@@ -3903,19 +3307,17 @@ bwfm_pci_preinit_dcmds(struct bwfm_pci_softc *sc)
 	device_printf(sc->sc_dev,
 	    "preinit: SET event_msgs (err=%d)\n", error);
 
-	/* SET SCAN_CHANNEL_TIME=40. */
 	error = bwfm_pci_msgbuf_dcmd_set_int(sc,
 	    BWFM_C_SET_SCAN_CHANNEL_TIME, 40);
 	device_printf(sc->sc_dev,
 	    "preinit: SET SCAN_CHANNEL_TIME=40 (err=%d)\n", error);
 
-	/* SET SCAN_UNASSOC_TIME=40. */
 	error = bwfm_pci_msgbuf_dcmd_set_int(sc,
 	    BWFM_C_SET_SCAN_UNASSOC_TIME, 40);
 	device_printf(sc->sc_dev,
 	    "preinit: SET SCAN_UNASSOC_TIME=40 (err=%d)\n", error);
 
-	/* SET txbf=1 (best-effort). */
+	/* txbf=1, best effort. */
 	v = htole32(1);
 	error = bwfm_pci_msgbuf_dcmd_set_var(sc, "txbf", &v, sizeof(v));
 	device_printf(sc->sc_dev,
@@ -3923,11 +3325,9 @@ bwfm_pci_preinit_dcmds(struct bwfm_pci_softc *sc)
 }
 
 /*
- * Bring up the net80211 attachment.  Reads the chip's MAC via
- * GET_VAR("cur_etheraddr"), populates the shared bwfm_softc, runs
- * the preinit DCMD chain, and calls bwfm_attach() to expose the
- * driver as wlan0.  Idempotent: subsequent writes with sc_ic
- * already attached return 0 without side effects.
+ * Attach net80211: read the MAC address, set up bwfm_softc, run the
+ * preinit commands and call bwfm_attach().  Returns 0 if already
+ * attached.
  */
 static int
 bwfm_pci_net80211_attach(struct bwfm_pci_softc *sc)
@@ -3955,11 +3355,7 @@ bwfm_pci_net80211_attach(struct bwfm_pci_softc *sc)
 	    "net80211_attach: chip MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
 	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-	/*
-	 * Run the preinit DCMDs before net80211 attach so the chip is
-	 * configured by the time any scan or join request can arrive
-	 * from userland.
-	 */
+	/* Configure the chip before userland can scan or join. */
 	bwfm_pci_preinit_dcmds(sc);
 
 	error = bwfm_attach(bsc);
@@ -3969,14 +3365,9 @@ bwfm_pci_net80211_attach(struct bwfm_pci_softc *sc)
 		return (error);
 	}
 	/*
-	 * Leave sup_wpa unset at attach: the join dispatch chooses the
-	 * mode later.  bwfm_join_wpa2 sets sup_wpa=1 (fw supplicant, PSK
-	 * offload, Linux brcmfmac parity: needed for the fw to actually
-	 * encrypt post-4-way data with the correct PTK); bwfm_join_wpa2_
-	 * host_eapol sets sup_wpa=0 (userspace wpa_supplicant runs 4-way,
-	 * wsec_key installs the PTK we derived).  Forcing sup_wpa=0 here
-	 * would break the firmware-supplicant mode: the chip would not
-	 * transmit data, since the wsec_key path is not running.
+	 * Leave sup_wpa unset; the join code sets it.  bwfm_join_wpa2 uses
+	 * the firmware supplicant (sup_wpa=1), bwfm_join_wpa2_host_eapol
+	 * uses wpa_supplicant (sup_wpa=0).
 	 */
 	device_printf(sc->sc_dev,
 	    "net80211_attach: OK: create wlan0 with "
@@ -3986,10 +3377,8 @@ bwfm_pci_net80211_attach(struct bwfm_pci_softc *sc)
 }
 
 /*
- * The whole bring-up, with pauses between steps: firmware (unless it is
- * already running), msgbuf, WLC_UP, net80211.  Runs in its own thread so
- * kldload returns at once, and stops between steps if the device is
- * detaching.
+ * Full bring-up in its own thread: firmware (unless running), msgbuf,
+ * WLC_UP, net80211.  Stops between steps if detaching.
  */
 static void
 bwfm_pci_autostart(void *arg)
@@ -4058,20 +3447,10 @@ bwfm_pci_sysctl_net80211_detach(SYSCTL_HANDLER_ARGS)
 }
 
 /*
- * ACPI S3 / D3 suspend/resume.  Refused by default (opt in with
- * hw.bwfm_pci.pm_supported=1).  Warm resume works when the platform
- * keeps aux power to the chip; after a cold resume (chip power off)
- * resume falls back to bwfm_pci_cold_reattach, and if that fails the
- * module has to be reloaded.
- *
- *   - Suspend: brings VAPs to INIT, sends WLC_DOWN, then the mbdata
- *     D3 handshake (H2D_HOST_D3_INFORM + wait for D2H_DEV_D3_ACK,
- *     2 s timeout).  If the fw acks, DMA is quiesced before ACPI
- *     removes power.
- *   - Resume: sends H2D_HOST_D0_INFORM (the firmware does not ack
- *     D0), then re-issues WLC_UP.  If WLC_UP succeeds the chip was
- *     warm and net80211 is usable again; otherwise the chip is
- *     treated as cold and rebuilt.
+ * Suspend and resume, off unless hw.bwfm_pci.pm_supported=1.
+ * Suspend puts the vaps in INIT, sends WLC_DOWN and the D3 inform
+ * (2 s for the ack).  Resume sends D0 inform, which is not acked, and
+ * WLC_UP; if that fails the chip is rebuilt with cold_reattach.
  */
 static int bwfm_pci_pm_supported = 0;
 SYSCTL_INT(_hw_bwfm_pci, OID_AUTO, pm_supported, CTLFLAG_RDTUN,
@@ -4095,11 +3474,7 @@ bwfm_pci_suspend(device_t dev)
 		return (EOPNOTSUPP);
 	}
 
-	/*
-	 * Best-effort suspend: bring each vap back to INIT so net80211
-	 * flushes state cleanly, then send WLC_DOWN so the fw stops
-	 * autonomous DMA before the bus takes the chip's power away.
-	 */
+	/* Vaps to INIT, then WLC_DOWN to stop firmware DMA. */
 	if (BWFM_IC_UP(bsc)) {
 		vap = TAILQ_FIRST(&bsc->sc_ic.ic_vaps);
 		if (vap != NULL)
@@ -4112,11 +3487,8 @@ bwfm_pci_suspend(device_t dev)
 	}
 
 	/*
-	 * D3 mailbox handshake: send H2D_HOST_D3_INFORM and wait up to
-	 * 2 s for the fw to reply with D2H_DEV_D3_ACK.  Ack means fw has
-	 * quiesced its DMA and is ready for the bus to remove power;
-	 * silence past the timeout is not fatal, and resume copes with
-	 * whatever state the chip is left in.
+	 * D3 inform, then wait up to 2 s for the ack.  No ack is not
+	 * fatal; resume handles whatever state is left.
 	 */
 	{
 		int rc = bwfm_pci_msgbuf_send_mb_data(sc,
@@ -4147,21 +3519,12 @@ bwfm_pci_resume(device_t dev)
 		return (0);
 
 	/*
-	 * D0 mailbox notify: after ACPI has restored bus power the
-	 * fw expects H2D_HOST_D0_INFORM before it will accept any
-	 * DMA / DCMD traffic again.  The firmware does not ack D0 the
-	 * way it acks D3.  If the D3 side never reached the firmware the
-	 * message is meaningless but harmless.
+	 * The firmware needs D0 inform before it accepts traffic again.
+	 * It does not ack it.
 	 */
 	(void)bwfm_pci_msgbuf_send_mb_data(sc, BWFM_H2D_HOST_D0_INFORM);
 
-	/*
-	 * Warm resume: if config space still reads the chip's vendor ID
-	 * the PCIe link is up and the firmware is likely alive, so
-	 * re-issuing WLC_UP is all that is needed.  Config space is
-	 * served by the root complex, so the probe is safe even on a cold
-	 * chip; it just returns 0xffff and we take the cold path.
-	 */
+	/* Chip still answers in config space: try WLC_UP only. */
 	if (bwfm_pci_chip_alive_cfg(sc)) {
 		v = htole32(1);
 		if (bwfm_dcmd_set(bsc, BWFM_C_UP, &v, sizeof(v)) == 0) {
@@ -4177,11 +3540,7 @@ bwfm_pci_resume(device_t dev)
 		    "resume: chip cfg absent: cold reattach\n");
 	}
 
-	/*
-	 * Cold resume: the firmware is gone, so rebuild everything (see
-	 * bwfm_pci_cold_reattach).  net80211 stays attached and the VAP
-	 * re-associates once the firmware is up.
-	 */
+	/* Cold: rebuild.  net80211 stays attached and reassociates. */
 	if (bwfm_pci_cold_reattach(sc) != 0) {
 		device_printf(dev,
 		    "resume: cold reattach failed: kldunload+kldload "

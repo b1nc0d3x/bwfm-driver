@@ -3,31 +3,16 @@
  *
  * Copyright (c) 2026 Kyle Crenshaw <b1nc0d3x@gmail.com>
  *
- * Broadcom FullMAC USB transport glue for bwfm.
+ * Broadcom FullMAC USB transport for bwfm.
  *
- * Needs no kernel patches; COMPATIBILITY.md lists what each bus needs.
+ * Attach reads the boot ROM version with DL_GETVER.  If the chip already
+ * reports BWFM_POSTBOOT_ID the firmware is running; otherwise the TRX
+ * image is downloaded (DL_START, bulk-OUT chunks, DL_GO) and DL_GETVER
+ * is polled until it does.  Control messages go out as class requests
+ * on EP0 and replies are read by a kernel thread.
  *
- * Lifecycle (BCM43236 example):
- *   1. uhub matches us via STRUCT_USB_HOST_ID; probe accepts iface 0.
- *   2. attach() discovers bulk-IN / bulk-OUT endpoints, sets up the
- *      usb_xfer slots, then issues DL_GETVER to read the boot ROM.
- *   3. If the chip reports BWFM_POSTBOOT_ID, firmware already runs and
- *      we jump straight to bwfm_attach() to wire net80211.
- *   4. Otherwise we look up the chip in bwfm_chip_table, fetch the
- *      firmware(9) blob, push it through DL_START / chunked bulk-OUT /
- *      DL_GO, then poll DL_GETVER until BWFM_POSTBOOT_ID appears.
- *      Finally we call bwfm_attach().
- *
- * Bus ops:
- *   bs_txctl   USB vendor-class control OUT (bmReq 0x21, bReq 0)
- *   bs_rxctl   Drained by the dedicated EP0-pump kthread; the core
- *              owns the wakeup/match logic via bwfm_rxctl().
- *   bs_txdata  Bulk-OUT pipe (post-boot data path).
- *   bs_stop    Stops the transfers; detach does the teardown.
- *
- * The download protocol and the control-pipe requests follow OpenBSD's
- * sys/dev/usb/if_bwfm_usb.c rev 1.21 (Patrick Wildt) and Linux brcmfmac
- * usb.c (Broadcom); the code was written for this driver.
+ * The download and control protocol follow OpenBSD if_bwfm_usb.c
+ * rev 1.21 and Linux brcmfmac usb.c.
  */
 
 #include <sys/param.h>
@@ -66,13 +51,8 @@
 #define	BWFM_USB_DESC	"Broadcom FullMAC USB"
 
 /*
- * USB transfer slots.
- *
- * BWFM_BULK_DL_OUT is used during the firmware download phase only;
- * once the chip is running it's effectively idle.  BWFM_BULK_TX_OUT
- * carries post-boot data frames.  BWFM_BULK_RX_IN feeds events +
- * data frames into bwfm_rx_frame().  BWFM_INT_IN is informational
- * dongle status (8 bytes); we count + ignore.
+ * Transfer slots.  DL_OUT is used only for firmware download.  INT_IN
+ * carries 8-byte dongle status, which is ignored.
  */
 enum {
 	BWFM_BULK_DL_OUT,
@@ -85,20 +65,12 @@ enum {
 #define	BWFM_TX_BUFSZ		2048
 #define	BWFM_CTL_REPLY_MAX	4096
 
-/*
- * Frames waiting for the bulk-OUT pipe.  The queue is bounded: when
- * the pipe stalls or the stack sends faster than USB can carry, new
- * frames are dropped instead of holding mbufs without limit.
- */
+/* Bulk-OUT queue limit; frames past it are dropped. */
 #define	BWFM_USB_TXQ_LEN	256
 
-/*
- * Per-USB-attach state.  Embeds a bwfm_softc as its first member so
- * the core can recover us via container_of-style casts (the core
- * itself only sees a struct bwfm_softc *).
- */
+/* USB softc.  bus_sc is first; see SC_TO_USB(). */
 struct bwfm_usb_softc {
-	struct bwfm_softc	 bus_sc;	/* shared core state (first member) */
+	struct bwfm_softc	 bus_sc;	/* must be first */
 	struct usb_device	*sc_udev;	/* USB device handle */
 	struct usb_xfer		*sc_xfer[BWFM_N_XFER];	/* USB transfer slots */
 	struct proc		*sc_ctlrx_proc;	/* control-read thread */
@@ -152,7 +124,6 @@ static int	bwfm_usb_read_bootrom(struct bwfm_usb_softc *);
 static int	bwfm_usb_enumerate_endpoints(struct bwfm_usb_softc *,
 		    struct usb_attach_arg *);
 
-/* Bus ops, forward-declared so the const table can refer to them. */
 static int	bwfm_usb_bs_txctl(struct bwfm_softc *, const void *, size_t);
 static int	bwfm_usb_bs_rxctl(struct bwfm_softc *, void *, size_t *, int);
 static int	bwfm_usb_bs_txdata(struct bwfm_softc *, struct mbuf *);
@@ -208,11 +179,8 @@ static const struct usb_config bwfm_usb_config[BWFM_N_XFER] = {
 };
 
 /*
- * Endpoint discovery.  The boot-ROM-mode interface has 2 bulk
- * endpoints (one IN, one OUT); after firmware boot the same two
- * endpoints carry post-boot data.  Some images expose 4 endpoints
- * (separate RX/TX for data vs. firmware download); we treat the
- * first matching pair as the canonical bulk pipes.
+ * Use the first bulk-IN and bulk-OUT endpoints.  Boot ROM and firmware
+ * share them; images with four endpoints still work with the first pair.
  */
 static int
 bwfm_usb_enumerate_endpoints(struct bwfm_usb_softc *sc,
@@ -221,14 +189,8 @@ bwfm_usb_enumerate_endpoints(struct bwfm_usb_softc *sc,
 	struct usb_endpoint_descriptor *ed;
 
 	/*
-	 * Walk every endpoint descriptor in the interface and record
-	 * the first bulk-IN and bulk-OUT addresses.
-	 *
-	 * usbd_find_descriptor's subtype filter compares offset-2 of
-	 * the descriptor: for endpoint descriptors that byte is
-	 * bEndpointAddress, not bmAttributes, so we cannot filter
-	 * by transfer type via the subtype mask.  Skip the filter
-	 * and check bmAttributes ourselves.
+	 * The usbd_find_descriptor() subtype filter matches byte 2, which
+	 * for an endpoint is bEndpointAddress, so check bmAttributes here.
 	 */
 	ed = NULL;
 	while ((ed = usbd_find_descriptor(uaa->device, ed,
@@ -252,11 +214,7 @@ bwfm_usb_enumerate_endpoints(struct bwfm_usb_softc *sc,
 	return (0);
 }
 
-/*
- * Vendor-defined boot-ROM control request.  All boot-ROM commands
- * share this shape: bmRequestType = 0xc0 (device->host vendor iface),
- * bRequest = cmd, payload of `len` bytes.  Synchronous.
- */
+/* Synchronous boot ROM vendor read request; bRequest is the command. */
 static int
 bwfm_usb_dl_cmd(struct bwfm_usb_softc *sc, uint8_t cmd, void *buf, int len)
 {
@@ -281,11 +239,7 @@ bwfm_usb_dl_cmd(struct bwfm_usb_softc *sc, uint8_t cmd, void *buf, int len)
 	return (0);
 }
 
-/*
- * DL bulk-OUT callback.  Drives the firmware download cursor: each
- * SETUP transition pulls the next chunk from sc->sc_dl_buf; when the
- * last chunk has been sent we set sc_dl_done and wake the loader.
- */
+/* Firmware download: send sc_dl_buf in chunks, then wake the loader. */
 static void
 bwfm_usb_dl_cb(struct usb_xfer *xfer, usb_error_t error)
 {
@@ -323,11 +277,8 @@ bwfm_usb_dl_cb(struct usb_xfer *xfer, usb_error_t error)
 }
 
 /*
- * Push a TRX-wrapped firmware image into the boot ROM:
- *   1. DL_START -> chip enters DL_WAITING
- *   2. chunked bulk-OUT writes until image is in
- *   3. DL_GETSTATE confirms DL_RUNNABLE
- *   4. DL_GO transfers control to the loaded image
+ * Download a TRX image: DL_START (expect DL_WAITING), bulk-OUT chunks,
+ * DL_GETSTATE (expect DL_RUNNABLE), then DL_GO.
  */
 static int
 bwfm_usb_load_firmware(struct bwfm_usb_softc *sc, const uint8_t *ucode,
@@ -388,7 +339,6 @@ bwfm_usb_load_firmware(struct bwfm_usb_softc *sc, const uint8_t *ucode,
 	return (bwfm_usb_dl_cmd(sc, BWFM_DL_GO, &state, sizeof(state)));
 }
 
-/* read the boot ROM version from the chip */
 static int
 bwfm_usb_read_bootrom(struct bwfm_usb_softc *sc)
 {
@@ -398,15 +348,9 @@ bwfm_usb_read_bootrom(struct bwfm_usb_softc *sc)
 }
 
 /*
- * Bulk-IN callback.  Pulls full frames out of the pipe and hands them
- * to the bwfm core via bwfm_rx_frame().  Resubmits unconditionally so
- * the pipe keeps draining.
- *
- * The USB framework invokes us with sc_mtx held; bwfm_rx_frame may
- * call ieee80211_input_all which takes net80211 locks and can
- * re-enter the driver.  Drop sc_mtx for the duration of the input
- * call (run(4) pattern) and re-acquire before falling through to
- * usbd_transfer_submit.
+ * Bulk-IN: pass each frame to bwfm_rx_frame() and resubmit.  Called
+ * with sc_mtx held; drop it around bwfm_rx_frame(), which can enter
+ * net80211 and re-enter the driver.
  */
 static void
 bwfm_usb_bulk_rx_cb(struct usb_xfer *xfer, usb_error_t error)
@@ -429,7 +373,7 @@ bwfm_usb_bulk_rx_cb(struct usb_xfer *xfer, usb_error_t error)
 		usbd_copy_out(pc, 0, mtod(m, void *), actlen);
 		m->m_len = m->m_pkthdr.len = actlen;
 		mtx_unlock(&sc->bus_sc.sc_mtx);
-		/* USB carries events in band; no separate channel. */
+		/* Events arrive in band on USB. */
 		bwfm_rx_frame(&sc->bus_sc, m, true);
 		mtx_lock(&sc->bus_sc.sc_mtx);
 		/* FALLTHROUGH */
@@ -447,7 +391,7 @@ resubmit:
 	}
 }
 
-/* count the frame in flight as sent if it was EAPOL; sc_mtx held */
+/* Account for a finished EAPOL frame.  Called with sc_mtx held. */
 static void
 bwfm_usb_eapol_done(struct bwfm_usb_softc *sc)
 {
@@ -459,13 +403,7 @@ bwfm_usb_eapol_done(struct bwfm_usb_softc *sc)
 		wakeup(&sc->sc_tx_eapol);
 }
 
-/*
- * Bulk-OUT data callback.  bs_txdata enqueues mbufs onto sc_tx_q and
- * kicks the xfer; on each callback we dequeue one mbuf, prepend the
- * 4-byte BCDC data header, copy the mbuf payload in, submit, and
- * free the mbuf.  Synchronisation is via sc_mtx, which the USB
- * framework holds when the callback fires.
- */
+/* Bulk-OUT: send the next queued frame behind a 4-byte BCDC header. */
 static void
 bwfm_usb_bulk_tx_cb(struct usb_xfer *xfer, usb_error_t error)
 {
@@ -477,7 +415,7 @@ bwfm_usb_bulk_tx_cb(struct usb_xfer *xfer, usb_error_t error)
 
 	usbd_xfer_status(xfer, &actlen, NULL, NULL, NULL);
 
-	/* Whatever happened to the last frame, it is no longer queued. */
+	/* The previous frame is done, sent or not. */
 	if (USB_GET_STATE(xfer) != USB_ST_SETUP)
 		bwfm_usb_eapol_done(sc);
 
@@ -549,10 +487,8 @@ bwfm_usb_int_in_cb(struct usb_xfer *xfer, usb_error_t error)
 }
 
 /*
- * EP0 control-IN pump.  Loops on UT_READ_CLASS_INTERFACE bRequest 1
- * pulls (the way the chip emits BCDC replies on USB) and shuttles
- * each response into bwfm_rxctl() for reqid demultiplex.  Exits on
- * sc_dying; teardown waits for it with bwfm_kproc_wait.
+ * Control reply thread.  Reads BCDC replies with class request 1 on
+ * EP0 and passes them to bwfm_rxctl().  Exits when sc_dying is set.
  */
 static void
 bwfm_usb_ctlrx_thread(void *arg)
@@ -565,13 +501,9 @@ bwfm_usb_ctlrx_thread(void *arg)
 
 	while (!sc->bus_sc.sc_dying) {
 		/*
-		 * Read only while a sent command is waiting for its reply.
-		 * A read kept pending on the control pipe holds the
-		 * device's control lock, so each command's control write
-		 * queues behind it, often for several rounds.  That makes
-		 * a dcmd take seconds and the join sequence long enough
-		 * for wpa_supplicant's 10 s authentication timeout to
-		 * expire before the firmware joins.
+		 * Read only while a reply is expected.  A pending read
+		 * holds the control pipe and delays the next command's
+		 * write by seconds, enough to time out a join.
 		 */
 		mtx_lock(&sc->bus_sc.sc_ctl_mtx);
 		while (sc->sc_ctl_want == 0 && !sc->bus_sc.sc_dying)
@@ -613,8 +545,6 @@ bwfm_usb_ctlrx_thread(void *arg)
 	kproc_exit(0);
 }
 
-/* ----------------- bwfm_bus_ops implementations ---------------- */
-
 static int
 bwfm_usb_bs_txctl(struct bwfm_softc *bsc, const void *buf, size_t len)
 {
@@ -635,7 +565,7 @@ bwfm_usb_bs_txctl(struct bwfm_softc *bsc, const void *buf, size_t len)
 		const char *name = "";
 		int nlen = 0;
 
-		/* iovars carry their name right after the header */
+		/* An iovar name follows the header. */
 		if (len > sizeof(*d) &&
 		    (le32toh(d->cmd) == BWFM_C_GET_VAR ||
 		    le32toh(d->cmd) == BWFM_C_SET_VAR)) {
@@ -653,18 +583,11 @@ bwfm_usb_bs_txctl(struct bwfm_softc *bsc, const void *buf, size_t len)
 	return (0);
 }
 
-/* unused: replies arrive via the control-read thread */
 static int
 bwfm_usb_bs_rxctl(struct bwfm_softc *bsc, void *buf, size_t *lenp,
     int timeout_ms)
 {
-	/*
-	 * Not used by the core: the ctlrx kthread
-	 * (bwfm_usb_ctlrx_thread) calls bwfm_rxctl() directly with each
-	 * incoming reply, and bwfm_dcmd_get() waits on the per-request
-	 * sleep channel.  The stub keeps the vtable shape the same for
-	 * transports that prefer a caller-pulled rxctl.
-	 */
+	/* Unused: bwfm_usb_ctlrx_thread() delivers replies. */
 	(void)bsc;
 	(void)buf;
 	(void)lenp;
@@ -672,7 +595,6 @@ bwfm_usb_bs_rxctl(struct bwfm_softc *bsc, void *buf, size_t *lenp,
 	return (ENOTSUP);
 }
 
-/* queue a data frame to send */
 static int
 bwfm_usb_bs_txdata(struct bwfm_softc *bsc, struct mbuf *m)
 {
@@ -680,7 +602,7 @@ bwfm_usb_bs_txdata(struct bwfm_softc *bsc, struct mbuf *m)
 	bool eapol;
 	int err;
 
-	/* 802.11 from net80211 -> 802.3 for the firmware; see bwfm.c. */
+	/* The firmware takes 802.3 frames; see bwfm.c. */
 	if ((err = bwfm_deencap_80211(&m)) != 0) {
 		if (m != NULL)
 			m_freem(m);
@@ -708,7 +630,7 @@ bwfm_usb_bs_txdata(struct bwfm_softc *bsc, struct mbuf *m)
 	return (0);
 }
 
-/* wait for queued EAPOL frames to be sent to the chip */
+/* Wait until queued EAPOL frames have gone to the chip. */
 static int
 bwfm_usb_bs_wait_eapol_drain(struct bwfm_softc *bsc, int timeout_ms)
 {
@@ -735,45 +657,19 @@ bwfm_usb_bs_wait_eapol_drain(struct bwfm_softc *bsc, int timeout_ms)
 }
 
 /*
- * Shared teardown.  Called from the attach `fail:` label after
- * kproc_create has succeeded and from device_detach.  Both paths see
- * the same partially-initialised state on entry, so the same unwind
- * sequence walks them safely:
- *
- *   1. Set sc_dying so the ctlrx thread breaks out of its read loop
- *      and so dcmd callers stop arming new requests.
- *   2. Wake every sleeper on sc_ctl_pending so dcmd waiters exit with
- *      a benign error instead of dangling on a mutex we're about to
- *      destroy.
- *   3. Wait for the ctlrx thread to reach kproc_exit.
- *   4. bwfm_transport_teardown closes the receive gate, drains the
- *      core tasks and runs ieee80211_ifdetach.  The bulk callbacks
- *      may still fire at this point, but the closed gate turns them
- *      away before they reach net80211.
- *   5. usbd_transfer_unsetup drains bulk-RX / bulk-TX / INT
- *      callbacks; after it no callback fires.
- *   6. The tx queue is drained.
- *   7. mtx_destroy after all sleepers are gone.
+ * Teardown for detach and for attach failure after the control thread
+ * has started.  The thread must exit before usbd_transfer_unsetup(),
+ * and the locks are destroyed last.
  */
 static void
 bwfm_usb_teardown(struct bwfm_usb_softc *sc)
 {
 	struct bwfm_softc *bsc = &sc->bus_sc;
 
-	/*
-	 * Common prologue, shared with SDIO and PCIe in bwfm.c: set
-	 * sc_dying, wake ctl_pending waiters, drain in_flight_dcmd,
-	 * drain the scan_done and link tasks, ieee80211_ifdetach.
-	 */
 	bwfm_transport_teardown(bsc);
 
-	/*
-	 * USB-specific: drain the control-RX ithread proc that owns
-	 * the bulk-in xfer.  Must run before usbd_transfer_unsetup so
-	 * we don't tear the xfer out from under an in-flight callback.
-	 */
 	if (mtx_initialized(&bsc->sc_ctl_mtx)) {
-		/* It sleeps on sc_ctl_want; wake it to see sc_dying. */
+		/* Wake the control thread so it sees sc_dying. */
 		mtx_lock(&bsc->sc_ctl_mtx);
 		wakeup(&sc->sc_ctl_want);
 		mtx_unlock(&bsc->sc_ctl_mtx);
@@ -783,7 +679,6 @@ bwfm_usb_teardown(struct bwfm_usb_softc *sc)
 	if (sc->sc_xfer[0] != NULL)
 		usbd_transfer_unsetup(sc->sc_xfer, BWFM_N_XFER);
 
-	/* Drain any TX mbufs still queued; xfer is already shut down. */
 	mbufq_drain(&sc->sc_tx_q);
 
 	if (mtx_initialized(&bsc->sc_ctl_mtx)) {
@@ -794,14 +689,13 @@ bwfm_usb_teardown(struct bwfm_usb_softc *sc)
 		mtx_destroy(&bsc->sc_mtx);
 }
 
-/* stop the device */
 static void
 bwfm_usb_bs_stop(struct bwfm_softc *bsc)
 {
 	struct bwfm_usb_softc *sc = SC_TO_USB(bsc);
 	int i;
 
-	/* Stop the pipes only; detach owns the teardown and the locks. */
+	/* Stop transfers only; detach frees the rest. */
 	if (sc->sc_xfer[0] == NULL)
 		return;
 	mtx_lock(&bsc->sc_mtx);
@@ -810,8 +704,6 @@ bwfm_usb_bs_stop(struct bwfm_softc *bsc)
 			usbd_transfer_stop(sc->sc_xfer[i]);
 	mtx_unlock(&bsc->sc_mtx);
 }
-
-/* ------------------- newbus probe / attach / detach ---------------- */
 
 static int
 bwfm_usb_probe(device_t dev)
@@ -828,7 +720,6 @@ bwfm_usb_probe(device_t dev)
 	    sizeof(bwfm_usb_devs), uaa));
 }
 
-/* set up the USB device and load firmware */
 static int
 bwfm_usb_attach(device_t dev)
 {
@@ -849,12 +740,7 @@ bwfm_usb_attach(device_t dev)
 	sx_init(&bsc->sc_bcdc_sx, "bwfm bcdc");
 	TAILQ_INIT(&bsc->sc_ctl_pending);
 	mbufq_init(&sc->sc_tx_q, BWFM_USB_TXQ_LEN);
-	/*
-	 * Start reqid at 1 so a freshly-arrived event frame with id 0
-	 * cannot be matched against our first outstanding dcmd.  Broadcom
-	 * async events on EP0 generally carry id 0; a reqid-0 dcmd reply
-	 * would otherwise be indistinguishable from an event.
-	 */
+	/* Events on EP0 carry id 0, so start request ids at 1. */
 	bsc->sc_bcdc_reqid = 1;
 
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
@@ -897,10 +783,7 @@ bwfm_usb_attach(device_t dev)
 		device_printf(dev, "%s (chip 0x%04x rev %u)\n",
 		    bsc->sc_chip->desc, chip, chiprev);
 
-		/*
-		 * Record the firmware basename so bwfm_runtime_iovars
-		 * can look up the matching CLM.
-		 */
+		/* bwfm_runtime_iovars() uses this to find the CLM. */
 		strlcpy(bsc->sc_fw_basename, bsc->sc_chip->fwname,
 		    sizeof(bsc->sc_fw_basename));
 
@@ -917,7 +800,7 @@ bwfm_usb_attach(device_t dev)
 		if (error != 0)
 			goto fail;
 
-		/* Poll for the post-boot sentinel. */
+		/* Wait up to 1 s for BWFM_POSTBOOT_ID. */
 		for (int i = 0; i < 20; i++) {
 			pause_sbt("bwfmpb", SBT_1MS * 50, 0, 0);
 			memset(&bsc->sc_brom, 0, sizeof(bsc->sc_brom));
@@ -953,12 +836,7 @@ bwfm_usb_attach(device_t dev)
 	usbd_transfer_start(sc->sc_xfer[BWFM_INT_IN]);
 	mtx_unlock(&bsc->sc_mtx);
 
-	/*
-	 * Read MAC out of the firmware before bwfm_attach() consumes it
-	 * for ieee80211_ifattach().  iovar failure leaves bsc_macaddr as
-	 * zeros, which ieee80211_ifattach will treat as "device didn't
-	 * report": acceptable degradation.
-	 */
+	/* bwfm_attach() needs the MAC; it stays zero if this fails. */
 	{
 		size_t maclen = sizeof(bsc->sc_macaddr);
 		(void)bwfm_iovar_get(bsc, "cur_etheraddr", bsc->sc_macaddr,
@@ -966,12 +844,9 @@ bwfm_usb_attach(device_t dev)
 	}
 
 	/*
-	 * A chip that was already running firmware (the module reloaded
-	 * without a power cycle) skipped the bootrom lookup above, which
-	 * left sc_chip NULL and made the join encode chanspecs as D11AC.
-	 * The BCM43236 rejects those with BCME_BADCHAN.  Ask the
-	 * running firmware which chip it is: in brcmf_rev_info_le,
-	 * chiprev is word 3 and chipnum word 11.
+	 * Firmware was already running, so ask it for the chip; without
+	 * sc_chip chanspecs are encoded as D11AC, which BCM43236 rejects.
+	 * In brcmf_rev_info_le chiprev is word 3 and chipnum word 11.
 	 */
 	if (bsc->sc_chip == NULL) {
 		uint32_t rev[17];
@@ -1005,7 +880,6 @@ fail:
 	return (error);
 }
 
-/* tear down the USB device */
 static int
 bwfm_usb_detach(device_t dev)
 {
