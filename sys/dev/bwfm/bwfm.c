@@ -4852,10 +4852,11 @@ bwfm_runtime_iovars(struct bwfm_softc *sc)
 	 * on.
 	 */
 
-	device_printf(sc->sc_dev,
-	    "WARNING: firmware blob is from 2011 and predates Broadpwn/Kr00k/"
-	    "FragAttacks; see the driver's SECURITY.md.  Use for experimental/CTF "
-	    "only.\n");
+	/* Only the BCM43236 runs firmware this old. */
+	if (sc->sc_chip != NULL && sc->sc_chip->chip == 0xa8e4)
+		device_printf(sc->sc_dev, "WARNING: this firmware is from 2011 "
+		    "and lacks the Broadpwn, Kr00k and FragAttacks fixes; "
+		    "use it for testing only.\n");
 }
 
 /* detach the driver from the wifi stack */
