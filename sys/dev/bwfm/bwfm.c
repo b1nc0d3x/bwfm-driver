@@ -1926,12 +1926,98 @@ bwfm_cipher_to_algo(uint8_t cipher)
 	}
 }
 
+/* Addresses a chip reports when nothing on the board gave it its own. */
+static const uint8_t bwfm_placeholder_macs[][IEEE80211_ADDR_LEN] = {
+	{ 0x00, 0x90, 0x4c, 0xc5, 0x12, 0x38 },	/* Broadcom default */
+	{ 0x00, 0x90, 0x4c, 0xc5, 0x43, 0x60 },	/* bwfm_pci built-in NVRAM */
+	{ 0xb8, 0x27, 0xeb, 0x74, 0xf2, 0x6c },	/* brcmfmac43455-sdio.txt */
+};
+
+/* Serial numbers firmware leaves unset; they are the same on many boards. */
+static const char *const bwfm_filler_serials[] = {
+	"Default string", "None", "Not Applicable", "Not Available",
+	"Not Specified", "System Serial Number", "To be filled by O.E.M.",
+	"0123456789",
+};
+
+/* True if the SMBIOS serial number looks unique to this board. */
+static bool
+bwfm_serial_usable(const char *serial)
+{
+	const char *p;
+	u_int i;
+
+	if (serial == NULL || strlen(serial) < 4)
+		return (false);
+	for (i = 0; i < nitems(bwfm_filler_serials); i++)
+		if (strcasecmp(serial, bwfm_filler_serials[i]) == 0)
+			return (false);
+	/* all one character, such as 0000 or FFFF */
+	for (p = serial + 1; *p == serial[0]; p++)
+		;
+	return (*p != '\0');
+}
+
+/*
+ * Replace a placeholder address with a locally administered one, so two
+ * boards on one network do not share it.  It is a hash of the SMBIOS
+ * serial number and the device name, so it stays the same across boots;
+ * without a usable serial number it is random, as in Linux, and kept for
+ * a later reattach.  The vap writes it to the chip at create, and
+ * "wlan create ... wlanaddr" still overrides it.
+ */
+static void
+bwfm_fix_macaddr(struct bwfm_softc *sc)
+{
+	uint8_t old[IEEE80211_ADDR_LEN];
+	uint64_t h;
+	const char *p;
+	char *serial;
+	u_int i;
+	bool stable;
+
+	for (i = 0; i < nitems(bwfm_placeholder_macs); i++)
+		if (IEEE80211_ADDR_EQ(sc->sc_macaddr, bwfm_placeholder_macs[i]))
+			break;
+	if (i == nitems(bwfm_placeholder_macs))
+		return;
+	IEEE80211_ADDR_COPY(old, sc->sc_macaddr);
+	if (sc->sc_macaddr_made) {
+		IEEE80211_ADDR_COPY(sc->sc_macaddr, sc->sc_macaddr_new);
+		return;
+	}
+
+	serial = kern_getenv("smbios.system.serial");
+	stable = bwfm_serial_usable(serial);
+	if (stable) {
+		/* FNV-1a */
+		h = 0xcbf29ce484222325ULL;
+		for (p = serial; *p != '\0'; p++)
+			h = (h ^ (uint8_t)*p) * 0x100000001b3ULL;
+		for (p = device_get_nameunit(sc->sc_dev); *p != '\0'; p++)
+			h = (h ^ (uint8_t)*p) * 0x100000001b3ULL;
+		for (i = 0; i < IEEE80211_ADDR_LEN; i++)
+			sc->sc_macaddr[i] = (uint8_t)(h >> (i * 8));
+	} else {
+		arc4random_buf(sc->sc_macaddr, IEEE80211_ADDR_LEN);
+	}
+	freeenv(serial);
+	/* Locally administered, unicast. */
+	sc->sc_macaddr[0] = (sc->sc_macaddr[0] & 0xfc) | 0x02;
+	IEEE80211_ADDR_COPY(sc->sc_macaddr_new, sc->sc_macaddr);
+	sc->sc_macaddr_made = true;
+
+	device_printf(sc->sc_dev, "chip has placeholder address %6D; using "
+	    "%6D (%s)\n", old, ":", sc->sc_macaddr, ":",
+	    stable ? "from the board serial number" : "random");
+}
+
 /* vap create: chain iv_newstate through bv_newstate. */
 /*
  * Give the firmware the vap's MAC address (cur_etheraddr).  The chip filters
  * frames by it, so an address set at create (wlan create ... wlanaddr, needed
  * for lagg(4) failover) does nothing otherwise.  Written on every create, which
- * also restores the factory address.
+ * also restores the default address.
  */
 static void
 bwfm_set_fw_macaddr(struct bwfm_softc *sc,
@@ -1958,7 +2044,7 @@ bwfm_set_fw_macaddr(struct bwfm_softc *sc,
 		    error);
 	else if (!IEEE80211_ADDR_EQ(mac, sc->sc_macaddr))
 		device_printf(sc->sc_dev, "vap: using address %6D in place of "
-		    "the chip's %6D\n", mac, ":", sc->sc_macaddr, ":");
+		    "%6D\n", mac, ":", sc->sc_macaddr, ":");
 }
 
 static struct ieee80211vap *
@@ -4460,6 +4546,7 @@ bwfm_attach(struct bwfm_softc *sc)
 	bwfm_getradiocaps(ic, IEEE80211_CHAN_MAX, &ic->ic_nchans,
 	    ic->ic_channels);
 
+	bwfm_fix_macaddr(sc);
 	IEEE80211_ADDR_COPY(ic->ic_macaddr, sc->sc_macaddr);
 
 	ieee80211_ifattach(ic);

@@ -125,6 +125,9 @@ struct bwfm_softc {
 	device_t			 sc_dev;	/* backing device */
 	const struct bwfm_bus_ops	*sc_bus_ops;	/* transport operations table */
 	int				 sc_debug;	/* BWFM_DEBUG_* mask */
+	/* address made by bwfm_fix_macaddr, reused on reattach */
+	uint8_t				 sc_macaddr_new[IEEE80211_ADDR_LEN];
+	bool				 sc_macaddr_made;
 	bool				 sc_ic_attached;	/* net80211 attach done */
 	bool				 sc_dying;	/* detach in progress */
 	bool				 sc_tasks_inited;	/* TASK_INITs done */
