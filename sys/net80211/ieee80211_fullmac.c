@@ -97,6 +97,26 @@ fmac_bip_setiv(struct ieee80211_key *k __unused, uint8_t *ivp __unused)
 {
 }
 
+/*
+ * main added a node argument to ic_encap and ic_decap in the same series
+ * as IEEE80211_NODE_MFP (2026-12-22); 15.1 has neither.
+ */
+#ifdef IEEE80211_NODE_MFP
+static int
+fmac_bip_encap(struct ieee80211_key *k __unused,
+    const struct ieee80211_node *ni __unused, struct mbuf *m __unused)
+{
+	return (1);
+}
+
+static int
+fmac_bip_decap(struct ieee80211_key *k __unused,
+    const struct ieee80211_node *ni __unused, struct mbuf *m __unused,
+    int hdrlen __unused)
+{
+	return (1);
+}
+#else
 static int
 fmac_bip_encap(struct ieee80211_key *k __unused, struct mbuf *m __unused)
 {
@@ -109,6 +129,7 @@ fmac_bip_decap(struct ieee80211_key *k __unused, struct mbuf *m __unused,
 {
 	return (1);
 }
+#endif
 
 static int
 fmac_bip_enmic(struct ieee80211_key *k __unused, struct mbuf *m __unused,
